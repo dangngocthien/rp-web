@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nhập vai</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600&family=Literata:opsz,wght@7..72,400;7..72,500&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+<style>
+  :root {
+    --bg: #171a26;
+    --panel: #1f2334;
+    --line: #313852;
+    --text: #e9e7f1;
+    --muted: #9a9db5;
+    --lantern: #e3b565;
+  }
+  html, body { height: 100%; }
+  body { background: var(--bg); color: var(--text); font-family: 'Be Vietnam Pro', system-ui, sans-serif; }
+  .prose-story { font-family: 'Literata', Georgia, serif; font-size: 1.125rem; line-height: 1.85; white-space: pre-wrap; }
+  .player-line { border-left: 2px solid var(--lantern); padding-left: 1rem; color: var(--muted); white-space: pre-wrap; line-height: 1.7; }
+  .field { background: var(--bg); border: 1px solid var(--line); border-radius: 0.5rem; padding: 0.6rem 0.75rem; width: 100%; color: var(--text); }
+  .field:focus-visible, .btn:focus-visible, .story-link:focus-visible { outline: 2px solid var(--lantern); outline-offset: 2px; }
+  .btn { background: var(--lantern); color: #1a1508; font-weight: 600; border-radius: 0.5rem; padding: 0.55rem 1.1rem; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-quiet { color: var(--muted); border: 1px solid var(--line); border-radius: 0.5rem; padding: 0.45rem 0.9rem; }
+  .story-link { display: block; width: 100%; text-align: left; padding: 0.5rem 0.75rem; border-radius: 0.5rem; color: var(--muted); }
+  .story-link:hover { background: rgba(255,255,255,0.04); }
+  .story-link.active { color: var(--text); background: var(--panel); box-shadow: inset 2px 0 0 var(--lantern); }
+  .typing span { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; background: var(--lantern); animation: pulse 1.2s infinite ease-in-out; }
+  .typing span:nth-child(2) { animation-delay: .2s; }
+  .typing span:nth-child(3) { animation-delay: .4s; }
+  @keyframes pulse { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .typing span { animation: none; opacity: .7; } }
+  [x-cloak] { display: none !important; }
+</style>
+</head>
+<body x-data="app()" x-init="init()" x-cloak>
+<div class="flex h-full">
+
+  <!-- Danh sách truyện -->
+  <aside class="fixed inset-y-0 left-0 z-20 w-64 flex-col gap-3 p-4 border-r md:static md:flex"
+         :class="navOpen ? 'flex' : 'hidden'" style="background: var(--bg); border-color: var(--line);">
+    <button class="btn" @click="startCreate()">Truyện mới</button>
+    <nav class="flex-1 overflow-y-auto space-y-1" aria-label="Danh sách truyện">
+      <template x-for="s in stories" :key="s.id">
+        <button class="story-link" :class="current && current.id === s.id && 'active'" @click="open(s.id)" x-text="s.title"></button>
+      </template>
+    </nav>
+  </aside>
+
+  <main class="flex-1 flex flex-col min-w-0">
+    <header class="flex items-center gap-3 px-4 py-3 border-b md:hidden" style="border-color: var(--line);">
+      <button class="btn-quiet" @click="navOpen = !navOpen" aria-label="Mở danh sách truyện">Truyện</button>
+      <span class="truncate" x-text="current ? current.title : 'Nhập vai'"></span>
+    </header>
+
+    <!-- Tạo truyện -->
+    <section x-show="creating" class="flex-1 overflow-y-auto">
+      <form class="mx-auto max-w-xl p-6 space-y-4" @submit.prevent="createStory()">
+        <h1 class="text-xl font-semibold">Truyện mới</h1>
+        <label class="block space-y-1">
+          <span class="text-sm" style="color: var(--muted)">Tên truyện</span>
+          <input class="field" x-model="form.title" required>
+        </label>
+        <label class="block space-y-1">
+          <span class="text-sm" style="color: var(--muted)">Luật chơi và bối cảnh (AI luôn nhớ phần này)</span>
+          <textarea class="field" rows="9" x-model="form.system_prompt"></textarea>
+        </label>
+        <p x-show="error" class="text-sm" style="color: #ef8f8f" x-text="error"></p>
+        <div class="flex gap-2">
+          <button class="btn" type="submit">Tạo truyện</button>
+          <button class="btn-quiet" type="button" x-show="stories.length" @click="creating = false; error = ''">Huỷ</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Khung chat -->
+    <section x-show="!creating && current" class="flex-1 flex flex-col min-h-0">
+      <div class="flex-1 overflow-y-auto" x-ref="scroller">
+        <div class="mx-auto max-w-[68ch] px-5 py-8 space-y-7">
+          <template x-for="(m, i) in messages" :key="i">
+            <div>
+              <p x-show="m.role === 'model'" class="prose-story" x-text="m.content"></p>
+              <p x-show="m.role === 'model' && m.tokens_in != null" class="mt-2 text-xs" style="color: var(--muted)" x-text="tokenNote(m)"></p>
+              <p x-show="m.role === 'user'" class="player-line" x-text="m.content"></p>
+            </div>
+          </template>
+          <p x-show="messages.length === 0 && !busy" style="color: var(--muted)">Viết hành động hoặc lời thoại đầu tiên của bạn để bắt đầu.</p>
+          <div x-show="busy" class="typing" role="status" aria-label="AI đang viết"><span></span><span></span><span></span></div>
+        </div>
+      </div>
+      <div class="border-t px-4 py-3" style="border-color: var(--line); background: var(--bg);">
+        <div class="mx-auto max-w-[68ch] space-y-2">
+          <p x-show="error" class="text-sm" style="color: #ef8f8f" x-text="error" role="alert"></p>
+          <div class="flex gap-2 items-end">
+            <textarea class="field" rows="2" x-model="draft" placeholder="Bạn làm gì tiếp theo?"
+                      @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); send() }"></textarea>
+            <button class="btn" :disabled="busy || !draft.trim()" @click="send()">Gửi</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const DEFAULT_PROMPT = `Bạn là người dẫn truyện cho một trò chơi nhập vai chữ. Người chơi nhập hành động hoặc lời thoại; bạn kể tiếp diễn biến bằng tiếng Việt, ngôi thứ hai ("bạn"), khoảng 150-250 từ mỗi lượt.
+Giữ nhất quán với những gì đã xảy ra. Có thể tự tạo nhân vật và sự kiện mới, nhưng không quyết định thay hành động của người chơi.
+Bối cảnh: (viết thế giới, nhân vật chính, giọng văn bạn muốn ở đây)`;
+
+function app() {
+  return {
+    stories: [], current: null, messages: [],
+    draft: '', busy: false, error: '', creating: false, navOpen: false,
+    form: { title: '', system_prompt: DEFAULT_PROMPT },
+
+    async api(url, opts = {}) {
+      const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || `Lỗi ${r.status}`);
+      return data;
+    },
+    async init() {
+      this.stories = await this.api('/api/stories');
+      if (this.stories.length) await this.open(this.stories[0].id);
+      else this.creating = true;
+    },
+    async open(id) {
+      this.current = this.stories.find(s => s.id === id);
+      this.creating = false; this.navOpen = false; this.error = '';
+      this.messages = await this.api(`/api/stories/${id}/messages`);
+      this.scrollDown();
+    },
+    startCreate() {
+      this.creating = true; this.navOpen = false; this.error = '';
+      this.form = { title: '', system_prompt: DEFAULT_PROMPT };
+    },
+    async createStory() {
+      try {
+        const s = await this.api('/api/stories', { method: 'POST', body: JSON.stringify(this.form) });
+        this.stories.unshift({ id: s.id, title: s.title });
+        await this.open(s.id);
+      } catch (e) { this.error = e.message; }
+    },
+    async send() {
+      const text = this.draft.trim();
+      if (!text || this.busy) return;
+      this.busy = true; this.error = '';
+      this.messages.push({ role: 'user', content: text });
+      this.draft = '';
+      this.scrollDown();
+      try {
+        const { reply, tokens_in, tokens_out } = await this.api(`/api/stories/${this.current.id}/chat`, { method: 'POST', body: JSON.stringify({ text }) });
+        this.messages.push({ role: 'model', content: reply, tokens_in, tokens_out });
+      } catch (e) {
+        this.messages.pop();
+        this.draft = text;
+        this.error = e.message;
+      } finally {
+        this.busy = false;
+        this.scrollDown();
+      }
+    },
+    tokenNote(m) {
+      const n = v => (v ?? 0).toLocaleString('vi-VN');
+      return `${n(m.tokens_in)} token vào, ${n(m.tokens_out)} token ra`;
+    },
+    scrollDown() {
+      this.$nextTick(() => { const el = this.$refs.scroller; if (el) el.scrollTop = el.scrollHeight; });
+    },
+  };
+}
+</script>
+</body>
+</html>
