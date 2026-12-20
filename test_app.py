@@ -49,6 +49,8 @@ def fake_post(url, headers, json, timeout):
 
 
 A.requests.post = fake_post
+sleeps = []
+A._sleep = sleeps.append  # không chờ thật
 
 
 def messages(sid):
@@ -152,8 +154,8 @@ assert calls[-1][2]["contents"][0]["role"] == "user"
 
 # Lỗi 429 và bị chặn: báo lỗi, không lưu
 n = len(messages(sid))
-queue[:] = [Resp(ok=False, status_code=429, payload={"error": {"message": "quota"}})]
-assert chat(sid).status_code == 429 and not queue
+queue[:] = [Resp(ok=False, status_code=429, payload={"error": {"message": "quota", "details": [{"retryDelay": "120s"}]}})]
+assert chat(sid).status_code == 429 and not queue and not sleeps  # chờ quá lâu thì không tự chờ
 queue[:] = [Resp(payload={"promptFeedback": {"blockReason": "SAFETY"}})]
 assert chat(sid).status_code == 502
 assert len(messages(sid)) == n
@@ -265,6 +267,138 @@ con.close()
 play(1, "tiếp nữa")  # chơi tiếp trên DB cũ
 assert len(messages(1)) == 4
 A.DB_PATH = main_db
+
+# ===== Giai đoạn 5: thử lại, xoá và tạo lại lượt cuối =====
+def err(status, message="x", delay=None):
+    e = {"message": message}
+    if delay:
+        e["details"] = [{"retryDelay": delay}]
+    return Resp(ok=False, status_code=status, payload={"error": e})
+
+s5 = new_story()
+queue[:] = [err(429, delay="7s"), err(503), gemini_json("sau khi chờ")]
+sleeps.clear()
+r = chat(s5, "mở đầu")
+assert r.status_code == 200 and r.get_json()["reply"] == "sau khi chờ" and not queue
+assert sleeps == [8.0, 4], sleeps  # 429 chờ 7s + 1s; 503 ở lần thử thứ hai chờ 4s
+queue[:] = [err(429, "quota exceeded PerDay limit")]
+assert chat(s5, "x").status_code == 429 and not queue  # hết hạn mức ngày: không chờ vô ích
+queue[:] = [err(429, delay="5s")] * (A.RETRY_TIMES + 1)
+assert chat(s5, "x").status_code == 429 and not queue  # thử hết số lần thì báo lỗi
+assert len(messages(s5)) == 2
+
+# Xoá lượt cuối hoàn tác chính xác: nhân vật, cảnh, sự kiện
+play(s5, "lượt 2", narration="b", characters=[{"name": "Lan", "stats": {"hp": 10}}],
+     scene={"location": "Chợ", "present": ["Lan"]}, events=[{"text": "Gặp Lan", "importance": 3}])
+play(s5, "lượt 3", narration="c", characters=[{"name": "Lan", "stats": {"hp": 4}}, {"name": "Minh"}],
+     scene={"location": "Rừng", "present": ["Lan", "Minh"]}, events=[{"text": "Vào rừng", "importance": 3}])
+assert characters(s5)["Lan"]["stats"] == {"hp": 4} and "Minh" in characters(s5)
+r = c.delete(f"/api/stories/{s5}/last")
+assert r.get_json() == {"text": "lượt 3", "exact": True}
+assert characters(s5)["Lan"]["stats"] == {"hp": 10} and "Minh" not in characters(s5)
+assert memory(s5)["scene"]["location"] == "Chợ"
+assert [e["text"] for e in memory(s5)["events"]] == ["Gặp Lan"]
+assert len(messages(s5)) == 4
+
+# Tạo lại lượt cuối hiện có ("lượt 2"): cùng lời người chơi, kết quả mới thay thế lượt cũ
+queue[:] = [gemini_json("b mới", characters=[{"name": "Lan", "stats": {"hp": 7}}])]
+r = c.post(f"/api/stories/{s5}/regenerate")
+assert r.status_code == 200 and r.get_json()["reply"] == "b mới"
+assert [m["content"] for m in messages(s5)][-2:] == ["lượt 2", "b mới"] and len(messages(s5)) == 4
+assert characters(s5)["Lan"]["stats"] == {"hp": 7}
+assert [e["text"] for e in memory(s5)["events"]] == []  # sự kiện của lượt cũ đã bị gỡ
+# AI lỗi khi tạo lại: lượt cũ đã gỡ, trả lời người chơi về để gửi lại
+queue[:] = [err(500), err(500), err(500), err(500)]
+r = c.post(f"/api/stories/{s5}/regenerate")
+assert r.status_code == 502 and r.get_json()["text"] == "lượt 2" and len(messages(s5)) == 2
+assert "Lan" not in characters(s5)
+# Chỉ giữ SNAPSHOT_KEEP lượt có thể hoàn tác chính xác
+s6 = new_story()
+for i in range(A.SNAPSHOT_KEEP + 2):
+    play(s6, f"t{i}")
+exacts = []
+for _ in range(A.SNAPSHOT_KEEP + 2):
+    exacts.append(c.delete(f"/api/stories/{s6}/last").get_json()["exact"])
+assert exacts == [True] * A.SNAPSHOT_KEEP + [False] * 2 and messages(s6) == []
+assert c.delete(f"/api/stories/{s6}/last").status_code == 404
+assert c.post(f"/api/stories/{s6}/regenerate").status_code == 404
+# Nén rồi hoàn tác lượt kích hoạt nén: bản tóm tắt và cờ summarized trở về như cũ
+s7 = new_story()
+n_sum = len(summary_calls)
+for i in range(A.RECENT_TURNS + A.COMPACT_AT + 1):
+    play(s7, f"u{i}", events=[{"text": f"sk {i}", "importance": 2}])
+    if len(summary_calls) > n_sum:
+        break
+assert memory(s7)["summary"].startswith("Tóm tắt giả")
+c.delete(f"/api/stories/{s7}/last")
+assert memory(s7)["summary"] == "" and not any(e["summarized"] for e in memory(s7)["events"])
+
+# ===== Giai đoạn 7: sửa tay, xuất/nhập =====
+s8 = new_story("Truyện xuất")
+play(s8, "một", narration="m1", characters=[{"name": "Lan", "traits": "thợ rèn", "stats": {"hp": 9}}],
+     scene={"location": "Làng", "present": ["Lan"]}, events=[{"text": "Lan mở lò", "importance": 4, "location": "Làng", "characters": ["Lan"]}])
+lan = characters(s8)["Lan"]
+assert "id" in lan
+r = c.patch(f"/api/stories/{s8}/characters/{lan['id']}", json={"name": "Lan Anh", "stats": {"hp": 12, "mp": 3}})
+assert r.status_code == 200 and r.get_json()["stats"] == {"hp": 12, "mp": 3} and r.get_json()["traits"] == "thợ rèn"
+assert "Lan" not in characters(s8) and "Lan Anh" in characters(s8)
+r = c.post(f"/api/stories/{s8}/characters", json={"name": "Minh", "traits": "lính", "stats": {"hp": None, "vàng": 5}})
+assert r.status_code == 201 and r.get_json()["stats"] == {"vàng": 5}
+assert c.post(f"/api/stories/{s8}/characters", json={"name": " minh "}).status_code == 409
+assert c.patch(f"/api/stories/{s8}/characters/{r.get_json()['id']}", json={"name": "LAN ANH"}).status_code == 409
+assert c.post(f"/api/stories/{s8}/characters", json={"name": " "}).status_code == 400
+assert c.patch(f"/api/stories/999/characters/{lan['id']}", json={}).status_code == 404  # sai truyện
+ev_id = memory(s8)["events"][0]["id"]
+r = c.patch(f"/api/stories/{s8}/events/{ev_id}", json={"text": "Lan Anh mở lò rèn", "importance": 9})
+assert r.get_json()["text"] == "Lan Anh mở lò rèn" and r.get_json()["importance"] == 3 and r.get_json()["location"] == "Làng"
+r = c.post(f"/api/stories/{s8}/events", json={"text": "Lời thề cũ", "importance": 5, "characters": ["Minh"]})
+manual = r.get_json()["id"]
+assert c.post(f"/api/stories/{s8}/events", json={"text": " "}).status_code == 400
+assert any(e["id"] == manual and e["turn"] == 0 for e in memory(s8)["events"])
+play(s8, "hai", narration="m2", events=[{"text": "Có chuyện khác"}])
+c.delete(f"/api/stories/{s8}/last")  # hoàn tác lượt 2 không xoá sự kiện ghi tay
+assert any(e["id"] == manual for e in memory(s8)["events"])
+
+exp = c.get(f"/api/stories/{s8}/export")
+assert exp.status_code == 200 and "attachment" in exp.headers["Content-Disposition"]
+dump = json.loads(exp.get_data(as_text=True))
+assert dump["version"] == 1 and len(dump["messages"]) == 2 and len(dump["characters"]) == 2
+imp = c.post("/api/stories/import", json=dump)
+assert imp.status_code == 201
+s9 = imp.get_json()["id"]
+assert s9 != s8 and messages(s9) == messages(s8) and characters(s9).keys() == characters(s8).keys()
+assert characters(s9)["Lan Anh"]["stats"] == {"hp": 12, "mp": 3}
+m8, m9 = memory(s8), memory(s9)
+assert m9["scene"] == m8["scene"] and m9["summary"] == m8["summary"]
+assert [(e["turn"], e["text"], e["importance"]) for e in m9["events"]] == [(e["turn"], e["text"], e["importance"]) for e in m8["events"]]
+play(s9, "tiếp trên bản nhập")  # chơi tiếp được
+assert len(messages(s9)) == 4
+for bad in ({}, {"version": 2, "title": "x"}, {"version": 1, "title": " "}):
+    assert c.post("/api/stories/import", json=bad).status_code == 400
+assert c.post("/api/stories/import", json={"version": 1, "title": "Rác", "messages": [1, {"role": "bot", "content": "x"}],
+                                            "characters": ["a", {"name": ""}], "events": [{"text": ""}, 5]}).status_code == 201
+assert c.delete(f"/api/stories/{s8}/characters/{lan['id']}").status_code == 204
+assert c.delete(f"/api/stories/{s8}/characters/{lan['id']}").status_code == 404
+assert c.delete(f"/api/stories/{s8}/events/{manual}").status_code == 204
+assert c.delete(f"/api/stories/{s8}/events/{manual}").status_code == 404
+
+# ===== Sửa luật chơi, xoá truyện, quy tắc tên chỉ số =====
+s10 = new_story("Cũ", "luật cũ")
+play(s10, "a", characters=[{"name": "Lan", "stats": {"hp": 1}}], events=[{"text": "sk"}])
+assert "luật cũ" in system() and "dùng lại ĐÚNG tên chỉ số" in system()
+r = c.patch(f"/api/stories/{s10}", json={"title": " Mới ", "system_prompt": " luật mới "})
+assert r.status_code == 200 and r.get_json()["title"] == "Mới" and r.get_json()["system_prompt"] == "luật mới"
+play(s10, "b")
+assert "luật mới" in system() and "luật cũ" not in system()
+assert next(s for s in c.get("/api/stories").get_json() if s["id"] == s10)["title"] == "Mới"
+assert c.patch(f"/api/stories/{s10}", json={"title": " "}).status_code == 400
+assert c.patch(f"/api/stories/{s10}", json={"title": "Chỉ đổi tên"}).get_json()["system_prompt"] == "luật mới"
+assert c.patch("/api/stories/999", json={"title": "x"}).status_code == 404
+assert c.delete(f"/api/stories/{s10}").status_code == 204
+assert s10 not in [s["id"] for s in c.get("/api/stories").get_json()]
+assert messages(s10) == [] and characters(s10) == {} and c.get(f"/api/stories/{s10}/memory").status_code == 404
+assert c.delete(f"/api/stories/{s10}").status_code == 404
+assert len(messages(s9)) == 4  # truyện khác không bị ảnh hưởng
 
 # ===== Trang chủ và kiểm tra đầu vào =====
 assert c.get("/").status_code == 200

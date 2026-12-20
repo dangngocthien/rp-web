@@ -35,6 +35,20 @@
   .typing span:nth-child(3) { animation-delay: .4s; }
   @keyframes pulse { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
   @media (prefers-reduced-motion: reduce) { .typing span { animation: none; opacity: .7; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 0.6rem; padding: 0.7rem 0.8rem; }
+  .chip { display: inline-flex; gap: 0.35rem; align-items: baseline; background: var(--bg); border: 1px solid var(--line); border-radius: 0.4rem; padding: 0.1rem 0.5rem; font-size: 0.8rem; }
+  .chip dt { color: var(--muted); }
+  .link-btn { color: var(--muted); font-size: 0.8rem; padding: 0.15rem 0.45rem; border-radius: 0.35rem; }
+  .link-btn:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+  .link-btn.danger:hover { color: #ef8f8f; }
+  .link-btn:focus-visible, .tab:focus-visible { outline: 2px solid var(--lantern); outline-offset: 2px; }
+  .tab { padding: 0.45rem 0.8rem; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tab.on { color: var(--text); border-color: var(--lantern); }
+  .tl-item { position: relative; margin-left: 0.4rem; padding: 0 0 1rem 1.1rem; border-left: 1px solid var(--line); }
+  .tl-item::before { content: ''; position: absolute; left: -0.3rem; top: 0.4rem; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--bg); border: 1px solid var(--muted); }
+  .tl-item.hi::before { background: var(--lantern); border-color: var(--lantern); }
+  .present-dot { display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--lantern); }
+  .skip-hint { cursor: pointer; }
   [x-cloak] { display: none !important; }
 </style>
 </head>
@@ -45,6 +59,10 @@
   <aside class="fixed inset-y-0 left-0 z-20 w-64 flex-col gap-3 p-4 border-r md:static md:flex"
          :class="navOpen ? 'flex' : 'hidden'" style="background: var(--bg); border-color: var(--line);">
     <button class="btn" @click="startCreate()">Truyện mới</button>
+    <label class="btn-quiet text-center cursor-pointer text-sm">
+      Nhập truyện từ file
+      <input type="file" accept=".json,application/json" class="sr-only" @change="importFile($event)">
+    </label>
     <nav class="flex-1 overflow-y-auto space-y-1" aria-label="Danh sách truyện">
       <template x-for="s in stories" :key="s.id">
         <button class="story-link" :class="current && current.id === s.id && 'active'" @click="open(s.id)" x-text="s.title"></button>
@@ -53,9 +71,10 @@
   </aside>
 
   <main class="flex-1 flex flex-col min-w-0">
-    <header class="flex items-center gap-3 px-4 py-3 border-b md:hidden" style="border-color: var(--line);">
-      <button class="btn-quiet" @click="navOpen = !navOpen" aria-label="Mở danh sách truyện">Truyện</button>
+    <header class="flex items-center gap-3 px-4 py-3 border-b xl:hidden" style="border-color: var(--line);">
+      <button class="btn-quiet md:hidden" @click="navOpen = !navOpen; panelOpen = false" aria-label="Mở danh sách truyện">Truyện</button>
       <span class="truncate" x-text="current ? current.title : 'Nhập vai'"></span>
+      <button class="btn-quiet ml-auto" x-show="current && !creating && !editing" @click="panelOpen = !panelOpen; navOpen = false" aria-label="Mở nhân vật và dòng thời gian">Thông tin</button>
     </header>
 
     <!-- Tạo truyện -->
@@ -78,14 +97,39 @@
       </form>
     </section>
 
+    <!-- Sửa luật chơi -->
+    <section x-show="editing" class="flex-1 overflow-y-auto">
+      <form class="mx-auto max-w-xl p-6 space-y-4" @submit.prevent="saveEdit()">
+        <h1 class="text-xl font-semibold">Sửa truyện</h1>
+        <label class="block space-y-1">
+          <span class="text-sm" style="color: var(--muted)">Tên truyện</span>
+          <input class="field" x-model="editForm.title" required>
+        </label>
+        <label class="block space-y-1">
+          <span class="text-sm" style="color: var(--muted)">Luật chơi và bối cảnh (có hiệu lực từ lượt chat kế tiếp)</span>
+          <textarea class="field" rows="14" x-model="editForm.system_prompt"></textarea>
+        </label>
+        <p x-show="error" class="text-sm" style="color: #ef8f8f" x-text="error" role="alert"></p>
+        <div class="flex gap-2">
+          <button class="btn" type="submit">Lưu</button>
+          <button class="btn-quiet" type="button" @click="editing = false; error = ''">Huỷ</button>
+        </div>
+      </form>
+    </section>
+
     <!-- Khung chat -->
-    <section x-show="!creating && current" class="flex-1 flex flex-col min-h-0">
+    <section x-show="!creating && !editing && current" class="flex-1 flex flex-col min-h-0">
       <div class="flex-1 overflow-y-auto" x-ref="scroller">
         <div class="mx-auto max-w-[68ch] px-5 py-8 space-y-7">
           <template x-for="(m, i) in messages" :key="i">
             <div>
-              <p x-show="m.role === 'model'" class="prose-story" x-text="m.content"></p>
+              <p x-show="m.role === 'model'" class="prose-story" :class="m.shown !== undefined && 'skip-hint'" @click="skip(i)" x-text="shownText(m)"></p>
               <p x-show="m.role === 'model' && m.tokens_in != null" class="mt-2 text-xs" style="color: var(--muted)" x-text="tokenNote(m)"></p>
+              <div x-show="m.role === 'model' && i === messages.length - 1 && !busy && m.shown === undefined" class="mt-1 -ml-1.5 flex flex-wrap gap-1">
+                <button class="link-btn" @click="regenerate()">Tạo lại</button>
+                <button class="link-btn" @click="editLast()">Sửa lời bạn</button>
+                <button class="link-btn danger" @click="removeLast()">Xoá lượt</button>
+              </div>
               <p x-show="m.role === 'user'" class="player-line" x-text="m.content"></p>
             </div>
           </template>
@@ -95,7 +139,11 @@
       </div>
       <div class="border-t px-4 py-3" style="border-color: var(--line); background: var(--bg);">
         <div class="mx-auto max-w-[68ch] space-y-2">
-          <p x-show="error" class="text-sm" style="color: #ef8f8f" x-text="error" role="alert"></p>
+          <div x-show="error" class="flex flex-wrap items-center gap-2" role="alert">
+            <p class="text-sm" style="color: #ef8f8f" x-text="error"></p>
+            <button class="link-btn" x-show="draft.trim() && !busy" @click="send()">Gửi lại</button>
+          </div>
+          <p x-show="notice" class="text-sm" style="color: var(--muted)" x-text="notice"></p>
           <div class="flex gap-2 items-end">
             <textarea class="field" rows="2" x-model="draft" placeholder="Bạn làm gì tiếp theo?"
                       @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); send() }"></textarea>
@@ -105,6 +153,107 @@
       </div>
     </section>
   </main>
+
+  <!-- Panel nhân vật và dòng thời gian -->
+  <aside x-show="current && !creating && !editing" class="fixed inset-y-0 right-0 z-20 w-full max-w-sm flex-col border-l xl:static xl:flex xl:w-[22rem] xl:max-w-none"
+         :class="panelOpen ? 'flex' : 'hidden'" style="background: var(--bg); border-color: var(--line);" aria-label="Nhân vật và dòng thời gian">
+    <div class="flex items-center gap-1 px-3 pt-2 border-b" style="border-color: var(--line);">
+      <button class="tab" :class="tab === 'chars' && 'on'" @click="tab = 'chars'">Nhân vật</button>
+      <button class="tab" :class="tab === 'events' && 'on'" @click="tab = 'events'">Dòng thời gian</button>
+      <button class="link-btn ml-auto xl:hidden" @click="panelOpen = false">Đóng</button>
+    </div>
+    <div class="flex-1 overflow-y-auto p-3 space-y-3">
+      <div class="card text-sm space-y-0.5" x-show="memory.scene && (memory.scene.location || (memory.scene.present || []).length)">
+        <p x-show="memory.scene.location"><span style="color: var(--muted)">Địa điểm:</span> <span x-text="memory.scene.location"></span></p>
+        <p x-show="(memory.scene.present || []).length"><span style="color: var(--muted)">Có mặt:</span> <span x-text="(memory.scene.present || []).join(', ')"></span></p>
+      </div>
+      <p x-show="panelError" class="text-sm" style="color: #ef8f8f" x-text="panelError" role="alert"></p>
+
+      <!-- Nhân vật -->
+      <div x-show="tab === 'chars'" class="space-y-3">
+        <button class="btn-quiet w-full text-sm" x-show="!editChar" @click="startChar()">Thêm nhân vật</button>
+        <template x-if="editChar">
+          <form class="card space-y-2" @submit.prevent="saveChar()">
+            <p class="text-sm font-semibold" x-text="editChar.id ? 'Sửa nhân vật' : 'Thêm nhân vật'"></p>
+            <input class="field" placeholder="Tên" x-model="editChar.name" required>
+            <input class="field" placeholder="Vai trò, tính cách" x-model="editChar.traits">
+            <textarea class="field" rows="4" placeholder="Chỉ số, mỗi dòng một cái, ví dụ: máu: 80" x-model="editChar.stats"></textarea>
+            <div class="flex gap-2">
+              <button class="btn text-sm" type="submit">Lưu</button>
+              <button class="btn-quiet text-sm" type="button" @click="editChar = null">Huỷ</button>
+            </div>
+          </form>
+        </template>
+        <p x-show="!characters.length" class="text-sm" style="color: var(--muted)">Chưa có nhân vật. AI sẽ tự thêm khi truyện có người mới, hoặc bạn tự thêm.</p>
+        <template x-for="c in characters" :key="c.id">
+          <div class="card space-y-1.5">
+            <div class="flex items-center gap-2">
+              <span class="present-dot" x-show="isPresent(c)" title="Đang có mặt trong cảnh"></span>
+              <strong class="truncate" x-text="c.name"></strong>
+              <span class="ml-auto shrink-0">
+                <button class="link-btn" @click="startChar(c)">Sửa</button>
+                <button class="link-btn danger" @click="deleteChar(c)">Xoá</button>
+              </span>
+            </div>
+            <p x-show="c.traits" class="text-sm" style="color: var(--muted)" x-text="c.traits"></p>
+            <dl class="flex flex-wrap gap-1.5">
+              <template x-for="[k, v] in Object.entries(c.stats)" :key="k">
+                <div class="chip"><dt x-text="k"></dt><dd x-text="fmt(v)"></dd></div>
+              </template>
+            </dl>
+          </div>
+        </template>
+      </div>
+
+      <!-- Dòng thời gian -->
+      <div x-show="tab === 'events'" class="space-y-3">
+        <details class="card text-sm" x-show="memory.summary">
+          <summary class="cursor-pointer" style="color: var(--muted)">Tóm tắt truyện đến nay</summary>
+          <p class="mt-2 whitespace-pre-wrap" x-text="memory.summary"></p>
+        </details>
+        <button class="btn-quiet w-full text-sm" x-show="!editEvent" @click="startEvent()">Ghi thêm sự kiện</button>
+        <template x-if="editEvent">
+          <form class="card space-y-2" @submit.prevent="saveEvent()">
+            <p class="text-sm font-semibold" x-text="editEvent.id ? 'Sửa sự kiện' : 'Ghi thêm sự kiện'"></p>
+            <textarea class="field" rows="2" placeholder="Một câu ngắn, đủ rõ để hiểu khi đọc lại" x-model="editEvent.text" required></textarea>
+            <input class="field" placeholder="Địa điểm (không bắt buộc)" x-model="editEvent.location">
+            <label class="flex items-center gap-2 text-sm" style="color: var(--muted)">Độ quan trọng
+              <select class="field !w-auto" x-model.number="editEvent.importance">
+                <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+              </select>
+            </label>
+            <div class="flex gap-2">
+              <button class="btn text-sm" type="submit">Lưu</button>
+              <button class="btn-quiet text-sm" type="button" @click="editEvent = null">Huỷ</button>
+            </div>
+          </form>
+        </template>
+        <p x-show="!memory.events.length" class="text-sm" style="color: var(--muted)">Chưa có sự kiện nào được ghi nhớ.</p>
+        <div>
+          <template x-for="e in eventsView()" :key="e.id">
+            <div class="tl-item" :class="e.importance >= 4 && 'hi'" :style="e.summarized && e.importance < 4 && 'opacity: .55'">
+              <div class="flex items-center gap-2 text-xs" style="color: var(--muted)">
+                <span x-text="e.turn ? 'Lượt ' + e.turn : 'Ghi tay'"></span>
+                <span x-show="e.location" x-text="'· ' + e.location"></span>
+                <span class="ml-auto tracking-widest" :aria-label="'Quan trọng ' + e.importance + ' trên 5'" x-text="dots(e.importance)"></span>
+              </div>
+              <p class="text-sm mt-0.5" x-text="e.text"></p>
+              <div class="mt-0.5 -ml-1.5">
+                <button class="link-btn" @click="startEvent(e)">Sửa</button>
+                <button class="link-btn danger" @click="deleteEvent(e)">Xoá</button>
+                <span x-show="e.summarized" class="text-xs ml-1" style="color: var(--muted)">đã vào tóm tắt</span>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+    <div class="p-3 border-t grid grid-cols-2 gap-2" style="border-color: var(--line);">
+      <button class="btn-quiet text-sm" @click="startEdit()">Sửa luật chơi</button>
+      <a class="btn-quiet text-center text-sm" :href="'/api/stories/' + (current ? current.id : 0) + '/export'">Xuất ra file</a>
+      <button class="btn-quiet text-sm col-span-2 hover:!text-[#ef8f8f]" @click="deleteStory()">Xoá truyện này</button>
+    </div>
+  </aside>
 </div>
 
 <script>
@@ -115,13 +264,16 @@ Bối cảnh: (viết thế giới, nhân vật chính, giọng văn bạn muố
 function app() {
   return {
     stories: [], current: null, messages: [],
-    draft: '', busy: false, error: '', creating: false, navOpen: false,
+    draft: '', busy: false, error: '', notice: '', creating: false, navOpen: false,
     form: { title: '', system_prompt: DEFAULT_PROMPT },
+    panelOpen: false, tab: 'chars', panelError: '', animId: 0,
+    editing: false, editForm: { title: '', system_prompt: '' },
+    characters: [], memory: { summary: '', scene: {}, events: [] }, editChar: null, editEvent: null,
 
     async api(url, opts = {}) {
       const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data.error || `Lỗi ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(data.error || `Lỗi ${r.status}`), { data });
       return data;
     },
     async init() {
@@ -130,32 +282,67 @@ function app() {
       else this.creating = true;
     },
     async open(id) {
+      this.animId++;
       this.current = this.stories.find(s => s.id === id);
-      this.creating = false; this.navOpen = false; this.error = '';
+      this.creating = false; this.editing = false; this.navOpen = false; this.panelOpen = false;
+      this.error = ''; this.notice = ''; this.panelError = ''; this.editChar = null; this.editEvent = null;
       this.messages = await this.api(`/api/stories/${id}/messages`);
       this.scrollDown();
+      await this.loadPanel();
+    },
+    async loadPanel() {
+      if (!this.current) return;
+      const id = this.current.id;
+      try {
+        const [characters, memory] = await Promise.all([
+          this.api(`/api/stories/${id}/characters`), this.api(`/api/stories/${id}/memory`)]);
+        if (this.current && this.current.id === id) { this.characters = characters; this.memory = memory; this.panelError = ''; }
+      } catch (e) { this.panelError = e.message; }
     },
     startCreate() {
-      this.creating = true; this.navOpen = false; this.error = '';
+      this.creating = true; this.editing = false; this.navOpen = false; this.error = '';
       this.form = { title: '', system_prompt: DEFAULT_PROMPT };
+    },
+    startEdit() {
+      this.editForm = { title: this.current.title, system_prompt: this.current.system_prompt || '' };
+      this.editing = true; this.panelOpen = false; this.error = '';
+    },
+    async saveEdit() {
+      try {
+        const s = await this.api(`/api/stories/${this.current.id}`, { method: 'PATCH', body: JSON.stringify(this.editForm) });
+        Object.assign(this.current, { title: s.title, system_prompt: s.system_prompt });
+        this.editing = false; this.error = '';
+      } catch (e) { this.error = e.message; }
+    },
+    async deleteStory() {
+      if (!confirm(`Xoá cả truyện "${this.current.title}"? Toàn bộ lịch sử, nhân vật và sự kiện sẽ mất (nên xuất ra file trước nếu muốn giữ).`)) return;
+      try {
+        await this.api(`/api/stories/${this.current.id}`, { method: 'DELETE' });
+        this.stories = this.stories.filter(s => s.id !== this.current.id);
+        this.animId++; this.panelOpen = false;
+        if (this.stories.length) await this.open(this.stories[0].id);
+        else { this.current = null; this.messages = []; this.characters = []; this.creating = true; }
+      } catch (e) { this.panelError = e.message; }
     },
     async createStory() {
       try {
         const s = await this.api('/api/stories', { method: 'POST', body: JSON.stringify(this.form) });
-        this.stories.unshift({ id: s.id, title: s.title });
+        this.stories.unshift({ id: s.id, title: s.title, system_prompt: this.form.system_prompt.trim() });
         await this.open(s.id);
       } catch (e) { this.error = e.message; }
     },
     async send() {
       const text = this.draft.trim();
       if (!text || this.busy) return;
-      this.busy = true; this.error = '';
+      this.finishAnim();
+      this.busy = true; this.error = ''; this.notice = '';
       this.messages.push({ role: 'user', content: text });
       this.draft = '';
       this.scrollDown();
       try {
         const { reply, tokens_in, tokens_out } = await this.api(`/api/stories/${this.current.id}/chat`, { method: 'POST', body: JSON.stringify({ text }) });
         this.messages.push({ role: 'model', content: reply, tokens_in, tokens_out });
+        this.typewrite(this.messages.length - 1);
       } catch (e) {
         this.messages.pop();
         this.draft = text;
@@ -164,6 +351,134 @@ function app() {
         this.busy = false;
         this.scrollDown();
       }
+      this.loadPanel();
+    },
+    // Giai đoạn 5: tạo lại / sửa / xoá lượt cuối
+    async regenerate() {
+      if (this.busy || this.messages.length < 2) return;
+      this.finishAnim();
+      this.busy = true; this.error = ''; this.notice = '';
+      this.messages.pop(); // gỡ câu trả lời cũ, giữ lời người chơi trên màn hình
+      this.scrollDown();
+      try {
+        const r = await this.api(`/api/stories/${this.current.id}/regenerate`, { method: 'POST' });
+        this.messages.push({ role: 'model', content: r.reply, tokens_in: r.tokens_in, tokens_out: r.tokens_out });
+        this.typewrite(this.messages.length - 1);
+      } catch (e) {
+        this.error = e.message;
+        if (e.data && e.data.text) this.draft = e.data.text; // lượt đã gỡ khỏi máy chủ: bấm Gửi lại
+        this.messages = await this.api(`/api/stories/${this.current.id}/messages`).catch(() => this.messages);
+      } finally {
+        this.busy = false;
+        this.scrollDown();
+      }
+      this.loadPanel();
+    },
+    async removeLast() {
+      if (this.busy || !confirm('Xoá lượt cuối (lời bạn và câu trả lời của AI)?')) return;
+      await this.undoLast(false);
+    },
+    async editLast() {
+      if (!this.busy) await this.undoLast(true);
+    },
+    async undoLast(intoDraft) {
+      this.finishAnim(); this.error = ''; this.notice = '';
+      try {
+        const r = await this.api(`/api/stories/${this.current.id}/last`, { method: 'DELETE' });
+        if (intoDraft) this.draft = r.text;
+        if (!r.exact) this.notice = 'Lượt này quá cũ để hoàn tác chính xác: chỉ tin nhắn và sự kiện bị xoá, nhân vật và cảnh giữ nguyên.';
+        this.messages = await this.api(`/api/stories/${this.current.id}/messages`);
+        await this.loadPanel();
+      } catch (e) { this.error = e.message; }
+      this.scrollDown();
+    },
+    // Hiệu ứng gõ chữ cho câu trả lời mới; bấm vào chữ để hiện hết, bỏ qua nếu người dùng tắt chuyển động
+    typewrite(idx) {
+      const m = this.messages[idx];
+      if (!m || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const id = ++this.animId, step = Math.max(2, Math.ceil(m.content.length / 150));
+      m.shown = 0;
+      const tick = () => {
+        const cur = this.messages[idx];
+        if (id !== this.animId || !cur || cur.shown === undefined) return;
+        cur.shown += step;
+        if (cur.shown >= cur.content.length) cur.shown = undefined;
+        this.scrollDown();
+        if (cur.shown !== undefined) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    },
+    finishAnim() { this.animId++; this.messages.forEach(m => { m.shown = undefined; }); },
+    skip(i) { if (this.messages[i] && this.messages[i].shown !== undefined) this.finishAnim(); },
+    shownText(m) { return m.shown === undefined ? m.content : m.content.slice(0, m.shown); },
+    // Giai đoạn 6-7: panel nhân vật / sự kiện, sửa tay, nhập truyện
+    fmt(v) { return typeof v === 'string' ? v : JSON.stringify(v); },
+    dots(n) { return '●'.repeat(n) + '○'.repeat(5 - n); },
+    isPresent(c) {
+      const name = c.name.trim().toLowerCase();
+      return ((this.memory.scene && this.memory.scene.present) || []).some(n => n.trim().toLowerCase() === name);
+    },
+    eventsView() { return [...this.memory.events].reverse(); },
+    statsToText(stats) { return Object.entries(stats).map(([k, v]) => `${k}: ${this.fmt(v)}`).join('\n'); },
+    textToStats(text) {
+      const out = {};
+      for (const line of text.split('\n')) {
+        const i = line.indexOf(':');
+        const k = line.slice(0, i).trim(), raw = line.slice(i + 1).trim();
+        if (i < 1 || !k || !raw) continue;
+        try { out[k] = JSON.parse(raw); } catch { out[k] = raw; }
+      }
+      return out;
+    },
+    startChar(c) {
+      this.panelError = '';
+      this.editChar = c ? { id: c.id, name: c.name, traits: c.traits, stats: this.statsToText(c.stats) }
+                        : { id: 0, name: '', traits: '', stats: '' };
+    },
+    async saveChar() {
+      const ch = this.editChar, base = `/api/stories/${this.current.id}/characters`;
+      const body = JSON.stringify({ name: ch.name, traits: ch.traits, stats: this.textToStats(ch.stats) });
+      try {
+        await this.api(ch.id ? `${base}/${ch.id}` : base, { method: ch.id ? 'PATCH' : 'POST', body });
+        this.editChar = null;
+        await this.loadPanel();
+      } catch (e) { this.panelError = e.message; }
+    },
+    async deleteChar(c) {
+      if (!confirm(`Xoá nhân vật ${c.name}?`)) return;
+      try { await this.api(`/api/stories/${this.current.id}/characters/${c.id}`, { method: 'DELETE' }); await this.loadPanel(); }
+      catch (e) { this.panelError = e.message; }
+    },
+    startEvent(e) {
+      this.panelError = '';
+      this.editEvent = e ? { id: e.id, text: e.text, location: e.location, importance: e.importance }
+                         : { id: 0, text: '', location: '', importance: 3 };
+    },
+    async saveEvent() {
+      const ev = this.editEvent, base = `/api/stories/${this.current.id}/events`;
+      const body = JSON.stringify({ text: ev.text, location: ev.location, importance: ev.importance });
+      try {
+        await this.api(ev.id ? `${base}/${ev.id}` : base, { method: ev.id ? 'PATCH' : 'POST', body });
+        this.editEvent = null;
+        await this.loadPanel();
+      } catch (e) { this.panelError = e.message; }
+    },
+    async deleteEvent(e) {
+      if (!confirm('Xoá sự kiện này khỏi trí nhớ?')) return;
+      try { await this.api(`/api/stories/${this.current.id}/events/${e.id}`, { method: 'DELETE' }); await this.loadPanel(); }
+      catch (err) { this.panelError = err.message; }
+    },
+    async importFile(ev) {
+      const file = ev.target.files[0];
+      ev.target.value = '';
+      if (!file) return;
+      try {
+        let data;
+        try { data = JSON.parse(await file.text()); } catch { throw new Error('File không phải JSON hợp lệ.'); }
+        const s = await this.api('/api/stories/import', { method: 'POST', body: JSON.stringify(data) });
+        this.stories.unshift({ id: s.id, title: s.title, system_prompt: typeof data.system_prompt === 'string' ? data.system_prompt : '' });
+        await this.open(s.id);
+      } catch (e) { alert('Không nhập được: ' + e.message); }
     },
     tokenNote(m) {
       const n = v => (v ?? 0).toLocaleString('vi-VN');

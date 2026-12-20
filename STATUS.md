@@ -1,7 +1,16 @@
 # Tình trạng dự án
 
 **Cập nhật:** 2026-12-20
-**Giai đoạn hiện tại:** 3 và 4 đã code xong, chờ bạn chơi thử với API key thật.
+**Giai đoạn hiện tại:** 1-7 đã code xong, chờ bạn chơi thử với API key thật và xem giao diện trên trình duyệt.
+
+## Giai đoạn 5-7 (mới)
+- **429/5xx tự thử lại** (tối đa `RETRY_TIMES`=3): 429 chờ đúng `retryDelay` Gemini báo (≤ `RETRY_WAIT_MAX`=45s); hết hạn mức ngày hoặc phải chờ lâu hơn thì báo lỗi ngay. Lệnh nén không tự thử lại.
+- **Hoàn tác lượt cuối**: mỗi lượt lưu snapshot (nhân vật, cảnh, tóm tắt, cờ sự kiện) ở tin AI, giữ `SNAPSHOT_KEEP`=5 lượt gần nhất. `DELETE /api/stories/<id>/last` (xoá, hoặc "Sửa lời bạn" đưa chữ về ô soạn), `POST .../regenerate` (tạo lại). Lượt cũ hơn 5 thì chỉ xoá tin nhắn và sự kiện, giao diện có báo.
+- **Giao diện**: panel phải (nhân vật có chỉ số và dấu "có mặt"; dòng thời gian sự kiện kèm tóm tắt), gõ chữ cho câu trả lời mới (bấm vào để hiện hết, tắt khi máy bật giảm chuyển động), nút Tạo lại / Sửa lời bạn / Xoá lượt, "Gửi lại" khi lỗi, panel thành ngăn kéo trên màn hình nhỏ.
+- **Sửa tay**: thêm/sửa/xoá nhân vật và sự kiện (`/characters`, `/events`); sự kiện ghi tay có `turn` = 0.
+- **Xuất/nhập**: `GET .../export` tải file JSON, `POST /api/stories/import` luôn tạo truyện mới.
+- **Sửa luật chơi / xoá truyện**: `PATCH /api/stories/<id>` (tên, luật chơi; áp từ lượt kế tiếp), `DELETE /api/stories/<id>` (xoá cả tin nhắn, nhân vật, sự kiện). Nút ở chân panel phải. `FORMAT_PROMPT` có thêm quy tắc dùng lại đúng tên chỉ số đã có.
+- **Chưa kiểm tra**: giao diện trên trình duyệt thật (chỉ kiểm tra cú pháp JS, thẻ HTML cân đối, và backend bằng `python test_app.py`).
 
 ## Đã có
 - Giai đoạn 1-2: Flask + SQLite, nhiều truyện, giao diện chat, Gemini trả JSON, bảng `characters` (xem lịch sử trong PLAN.md).
@@ -41,4 +50,4 @@
 - Các hằng số chỉnh ở đầu `app.py`: `RECENT_TURNS`, `EVENT_LIMIT`, `ROSTER_LIMIT`, `COMPACT_AT`, `KEEP_IMPORTANCE`.
 
 ## Tiếp theo
-Giai đoạn 5: bắt 429/hết quota và tự chờ thử lại, nút gửi lại, xoá/sửa lượt gần nhất.
+Chơi thử với API key thật, ghi lại lỗi giao diện hoặc chỗ AI trả JSON lạ rồi sửa. Chưa làm: embedding.

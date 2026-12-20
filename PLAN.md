@@ -26,9 +26,9 @@ AI chỉ trả về **phần thay đổi (delta)** của trạng thái, không b
 - [x] **2. Trạng thái có cấu trúc**: Gemini trả JSON `narration` + `state_changes`; bảng `characters`; bộ áp thay đổi, xử lý JSON lỗi. Kiểm tra: AI tạo nhân vật mới thì có trong DB, chỉ số đổi đúng.
 - [x] **3. Dựng prompt thông minh**: bảng `events`, truy xuất theo nhân vật/địa điểm/độ quan trọng/từ khoá (chưa dùng FTS5, xem STATUS), hiển thị token mỗi lượt. Kiểm tra: chơi 100+ lượt mà token input gần như phẳng.
 - [x] **4. Nén ký ức**: đủ 12 sự kiện cũ thì gộp thành một bản tóm tắt chạy (rolling), giữ sự kiện quan trọng. Kiểm tra: sau nén AI vẫn nhớ các mốc quan trọng.
-- [ ] **5. Lỗi và giới hạn**: bắt 429/hết quota, tự chờ thử lại, nút gửi lại, xoá/sửa lượt gần nhất.
-- [ ] **6. Giao diện đẹp**: panel nhân vật và chỉ số, dòng thời gian sự kiện, hiệu ứng chữ, dùng tốt trên điện thoại.
-- [ ] **7. Tùy chọn**: xuất/nhập truyện, sửa tay nhân vật và sự kiện, embedding nếu FTS5 chưa đủ.
+- [x] **5. Lỗi và giới hạn**: bắt 429/hết quota, tự chờ thử lại, nút gửi lại, xoá/sửa lượt gần nhất.
+- [x] **6. Giao diện đẹp**: panel nhân vật và chỉ số, dòng thời gian sự kiện, hiệu ứng chữ, dùng tốt trên điện thoại.
+- [x] **7. Tùy chọn**: xuất/nhập truyện, sửa tay nhân vật và sự kiện (embedding bỏ qua: chấm điểm bằng Python vẫn đủ, xem STATUS).
 
 Thứ tự: 1 → 2 → 3 là lõi giải quyết vấn đề; các giai đoạn sau làm dần.
 

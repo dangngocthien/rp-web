@@ -1,11 +1,13 @@
 import json
 import re
 import sqlite3
+import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 
 BASE = Path(__file__).parent
 DB_PATH = BASE / "roleplay.db"
@@ -16,6 +18,10 @@ ROSTER_LIMIT = 30     # số tên nhân vật "khác" gửi kèm (chỉ tên, kh
 COMPACT_AT = 12       # đủ bấy nhiêu sự kiện cũ chưa tóm tắt thì nén vào bản tóm tắt
 KEEP_IMPORTANCE = 4   # sự kiện từ mức này trở lên vẫn được truy xuất dù đã tóm tắt
 MAX_EVENTS_PER_TURN = 3
+RETRY_WAIT_MAX = 45   # 429: chờ tối đa bấy nhiêu giây mỗi lần; yêu cầu chờ lâu hơn thì báo lỗi luôn
+RETRY_TIMES = 3       # số lần thử lại tối đa cho 429 và lỗi 5xx
+_sleep = time.sleep   # tách riêng để test thay bằng hàm không chờ
+SNAPSHOT_KEEP = 5     # số lượt gần nhất có thể hoàn tác chính xác (xoá/tạo lại)
 
 # Nối sau luật chơi của từng truyện (không lưu trong DB, nên sửa ở đây là áp dụng cho mọi truyện).
 FORMAT_PROMPT = """
@@ -28,9 +34,16 @@ CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đ�
 Quy tắc:
 - narration là toàn bộ phần truyện hiển thị cho người chơi.
 - characters chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
+- Chỉ số: nhân vật đã có chỉ số nào thì dùng lại ĐÚNG tên chỉ số đó (giữ nguyên cách viết), không đặt tên khác cho cùng một thứ. Chỉ thêm chỉ số mới khi thật sự cần.
 - events: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. importance: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì để mảng rỗng.
 - scene: chỉ ghi khi địa điểm hoặc những người có mặt thay đổi, và ở lượt đầu tiên. present luôn gồm cả nhân vật của người chơi.
-- Dùng đúng tên trong danh sách nhân vật đã cho. Không có gì thay đổi thì dùng mảng rỗng hoặc bỏ qua khoá đó."""
+- Dùng đúng tên trong danh sách nhân vật đã cho. Không có gì thay đổi thì dùng mảng rỗng hoặc bỏ qua khoá đó.
+
+CHỈ SỐ VÀ TRẠNG THÁI (áp dụng cho mọi truyện):
+- Mọi thứ thuộc về trạng thái của nhân vật (chỉ số, cấp độ/cảnh giới, mức độ, tiền, vật phẩm đang giữ, mục tiêu hiện tại, quan hệ...) CHỈ được lưu ở state_changes.characters[].stats. narration là truyện kể và phần hiển thị, không phải nơi lưu trạng thái.
+- Nếu luật chơi yêu cầu in bảng trạng thái hoặc thông tin ở đầu/cuối lượt, đặt bảng đó trong narration như chữ để người chơi đọc. Số liệu trong bảng phải lấy từ stats và khớp với stats của lượt này. Bảng không thay cho stats.
+- Lượt nào có chỉ số đổi thì ghi giá trị mới vào stats. Không để narration nói một đằng, stats một nẻo.
+- Giá trị trong stats là số hoặc chuỗi ngắn (dưới khoảng 60 ký tự). Mô tả dài đưa vào traits hoặc events."""
 
 SUMMARY_PROMPT = """Bạn là người ghi biên niên sử cho một truyện nhập vai. Hãy hợp nhất bản tóm tắt hiện tại với các sự kiện mới thành MỘT bản tóm tắt mới.
 - Giữ mọi mốc quan trọng: quyết định lớn, quan hệ giữa các nhân vật, lời hứa, bí mật, vật phẩm quan trọng, mục tiêu đang theo đuổi.
@@ -62,6 +75,7 @@ NEW_COLUMNS = [
     ("characters", "last_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "tokens_in", "INTEGER"),
     ("messages", "tokens_out", "INTEGER"),
+    ("messages", "snapshot", "TEXT"),  # trạng thái trước lượt này, chỉ giữ ở lượt cuối để hoàn tác
 ]
 
 
@@ -123,8 +137,18 @@ def load_config():
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def call_gemini(system_prompt, history, json_mode=True):
-    """Trả về (text, (token_vào, token_ra)); token là None nếu Gemini không báo."""
+def _retry_delay(err):
+    """Số giây Gemini yêu cầu chờ (trường retryDelay dạng "12s"); mặc định 10."""
+    for d in err.get("details") or []:
+        m = re.fullmatch(r"([\d.]+)s", str(d.get("retryDelay", "")))
+        if m:
+            return float(m.group(1)) + 1
+    return 10
+
+
+def call_gemini(system_prompt, history, json_mode=True, retry=True):
+    """Trả về (text, (token_vào, token_ra)); token là None nếu Gemini không báo.
+    retry=True: 429 (chờ ngắn) và lỗi 5xx được tự thử lại vài lần."""
     cfg = load_config()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['model']}:generateContent"
     body = {"contents": [{"role": role, "parts": [{"text": text}]} for role, text in history]}
@@ -132,18 +156,30 @@ def call_gemini(system_prompt, history, json_mode=True):
         body["generationConfig"] = {"responseMimeType": "application/json"}
     if system_prompt:
         body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-    try:
-        r = requests.post(url, headers={"x-goog-api-key": cfg["api_key"]}, json=body, timeout=120)
-    except requests.RequestException as e:
-        raise GeminiError(f"Không kết nối được tới Gemini: {e}")
-    if not r.ok:
+    for attempt in range(RETRY_TIMES + 1):
         try:
-            detail = r.json()["error"]["message"]
+            r = requests.post(url, headers={"x-goog-api-key": cfg["api_key"]}, json=body, timeout=120)
+        except requests.RequestException as e:
+            raise GeminiError(f"Không kết nối được tới Gemini: {e}")
+        if r.ok:
+            break
+        try:
+            err = r.json()["error"]
+            detail = err["message"]
         except Exception:
-            detail = r.text[:300]
+            err, detail = {}, r.text[:300]
+        last_try = attempt == RETRY_TIMES or not retry
         if r.status_code == 429:
-            raise GeminiError(f"Gemini đang giới hạn lượt gọi (429). Chờ một lúc rồi gửi lại. {detail}", 429)
-        raise GeminiError(f"Gemini trả lỗi {r.status_code}: {detail}")
+            wait = _retry_delay(err)
+            if "PerDay" in detail or "per day" in detail.lower():
+                raise GeminiError(f"Đã hết hạn mức trong ngày của Gemini (429). Thử lại vào ngày mai hoặc đổi API key. {detail}", 429)
+            if last_try or wait > RETRY_WAIT_MAX:
+                raise GeminiError(f"Gemini đang giới hạn lượt gọi (429), cần chờ khoảng {int(wait)} giây. Bấm gửi lại sau đó. {detail}", 429)
+            _sleep(wait)
+        elif r.status_code >= 500 and not last_try:
+            _sleep(2 * (attempt + 1))
+        else:
+            raise GeminiError(f"Gemini trả lỗi {r.status_code}: {detail}")
     data = r.json()
     try:
         parts = data["candidates"][0]["content"]["parts"]
@@ -332,7 +368,7 @@ def maybe_compact(db, story_id, turn):
     lines = "\n".join(f"- (lượt {e['turn']}) {e['text']}" for e in old)
     prompt = f"Tóm tắt hiện tại:\n{summary or '(trống)'}\n\nSự kiện mới cần gộp:\n{lines}"
     try:
-        new_summary, _ = call_gemini(SUMMARY_PROMPT, [("user", prompt)], json_mode=False)
+        new_summary, _ = call_gemini(SUMMARY_PROMPT, [("user", prompt)], json_mode=False, retry=False)
     except GeminiError:
         return
     db.execute("UPDATE stories SET summary = ? WHERE id = ?", (new_summary.strip(), story_id))
@@ -349,7 +385,7 @@ def index():
 
 @app.get("/api/stories")
 def list_stories():
-    rows = get_db().execute("SELECT id, title FROM stories ORDER BY id DESC").fetchall()
+    rows = get_db().execute("SELECT id, title, system_prompt FROM stories ORDER BY id DESC").fetchall()
     return jsonify([dict(r) for r in rows])
 
 
@@ -368,6 +404,35 @@ def create_story():
     return jsonify(id=cur.lastrowid, title=title), 201
 
 
+@app.patch("/api/stories/<int:story_id>")
+def edit_story(story_id):
+    """Sửa tên và luật chơi của truyện đã tạo; có hiệu lực từ lượt chat kế tiếp."""
+    db = get_db()
+    row = db.execute("SELECT title, system_prompt FROM stories WHERE id = ?", (story_id,)).fetchone()
+    if not row:
+        return jsonify(error="Không tìm thấy truyện."), 404
+    data = request.get_json(silent=True) or {}
+    title = data["title"].strip() if isinstance(data.get("title"), str) else row["title"]
+    if not title:
+        return jsonify(error="Cần đặt tên truyện."), 400
+    prompt = data["system_prompt"].strip() if isinstance(data.get("system_prompt"), str) else row["system_prompt"]
+    db.execute("UPDATE stories SET title = ?, system_prompt = ? WHERE id = ?", (title, prompt, story_id))
+    db.commit()
+    return jsonify(id=story_id, title=title, system_prompt=prompt)
+
+
+@app.delete("/api/stories/<int:story_id>")
+def delete_story(story_id):
+    db = get_db()
+    if not db.execute("SELECT 1 FROM stories WHERE id = ?", (story_id,)).fetchone():
+        return jsonify(error="Không tìm thấy truyện."), 404
+    for table in ("messages", "characters", "events"):
+        db.execute(f"DELETE FROM {table} WHERE story_id = ?", (story_id,))
+    db.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+    db.commit()
+    return "", 204
+
+
 @app.get("/api/stories/<int:story_id>/messages")
 def get_messages(story_id):
     rows = get_db().execute(
@@ -376,18 +441,51 @@ def get_messages(story_id):
     return jsonify([dict(r) for r in rows])
 
 
-@app.post("/api/stories/<int:story_id>/chat")
-def chat(story_id):
-    db = get_db()
+def take_snapshot(db, story_id):
+    """Trạng thái trước một lượt, để hoàn tác chính xác (nhân vật, cảnh, tóm tắt, sự kiện chưa tóm tắt)."""
+    story = db.execute("SELECT summary, scene_json FROM stories WHERE id = ?", (story_id,)).fetchone()
+    chars = db.execute(
+        "SELECT name, name_key, traits, stats_json, last_turn FROM characters WHERE story_id = ?", (story_id,)
+    ).fetchall()
+    pending = db.execute("SELECT id FROM events WHERE story_id = ? AND summarized = 0", (story_id,)).fetchall()
+    return _dumps({
+        "summary": story["summary"], "scene": story["scene_json"],
+        "characters": [dict(r) for r in chars], "pending": [r["id"] for r in pending],
+    })
+
+
+def undo_last_turn(db, story_id):
+    """Xoá lượt cuối (tin người chơi + trả lời AI) và trả trạng thái về như trước lượt đó.
+    Trả về (lời người chơi, có hoàn tác chính xác không), hoặc None nếu không có lượt nào."""
+    rows = db.execute(
+        "SELECT id, role, content, snapshot FROM messages WHERE story_id = ? ORDER BY id DESC LIMIT 2", (story_id,)
+    ).fetchall()
+    if len(rows) < 2 or rows[0]["role"] != "model" or rows[1]["role"] != "user":
+        return None
+    model, user = rows
+    turn = db.execute("SELECT COUNT(*) FROM messages WHERE story_id = ? AND role = 'user'", (story_id,)).fetchone()[0]
+    db.execute("DELETE FROM events WHERE story_id = ? AND turn = ?", (story_id, turn))
+    snap = json.loads(model["snapshot"]) if model["snapshot"] else None
+    if snap:
+        db.execute("UPDATE stories SET summary = ?, scene_json = ? WHERE id = ?", (snap["summary"], snap["scene"], story_id))
+        db.execute("DELETE FROM characters WHERE story_id = ?", (story_id,))
+        db.executemany(
+            "INSERT INTO characters (story_id, name, name_key, traits, stats_json, last_turn) VALUES (?, ?, ?, ?, ?, ?)",
+            [(story_id, c["name"], c["name_key"], c["traits"], c["stats_json"], c["last_turn"]) for c in snap["characters"]],
+        )
+        db.executemany("UPDATE events SET summarized = 0 WHERE id = ?", [(i,) for i in snap["pending"]])
+    db.execute("DELETE FROM messages WHERE id IN (?, ?)", (model["id"], user["id"]))
+    db.commit()
+    return user["content"], bool(snap)
+
+
+def run_turn(db, story_id, text):
+    """Chạy một lượt chơi. Trả về (dữ liệu trả cho giao diện, mã HTTP)."""
     story = db.execute(
         "SELECT system_prompt, summary, scene_json FROM stories WHERE id = ?", (story_id,)
     ).fetchone()
     if not story:
-        return jsonify(error="Không tìm thấy truyện."), 404
-    text = ((request.get_json(silent=True) or {}).get("text") or "").strip()
-    if not text:
-        return jsonify(error="Tin nhắn trống."), 400
-
+        return {"error": "Không tìm thấy truyện."}, 404
     turn = db.execute(
         "SELECT COUNT(*) FROM messages WHERE story_id = ? AND role = 'user'", (story_id,)
     ).fetchone()[0] + 1
@@ -402,28 +500,69 @@ def chat(story_id):
     try:
         narration, changes, (tokens_in, tokens_out) = generate(system_prompt, history)
     except GeminiError as e:
-        return jsonify(error=str(e)), e.status
+        return {"error": str(e)}, e.status
 
     # Chỉ lưu khi AI đã trả lời thành công, để lượt lỗi không làm lệch lịch sử.
+    snapshot = take_snapshot(db, story_id)
     db.execute("INSERT INTO messages (story_id, role, content) VALUES (?, 'user', ?)", (story_id, text))
     db.execute(
-        "INSERT INTO messages (story_id, role, content, tokens_in, tokens_out) VALUES (?, 'model', ?, ?, ?)",
-        (story_id, narration, tokens_in, tokens_out),
+        "INSERT INTO messages (story_id, role, content, tokens_in, tokens_out, snapshot) VALUES (?, 'model', ?, ?, ?, ?)",
+        (story_id, narration, tokens_in, tokens_out, snapshot),
+    )
+    db.execute(  # chỉ giữ snapshot của SNAPSHOT_KEEP lượt gần nhất
+        "UPDATE messages SET snapshot = NULL WHERE story_id = ? AND role = 'model' AND id NOT IN "
+        "(SELECT id FROM messages WHERE story_id = ? AND role = 'model' ORDER BY id DESC LIMIT ?)",
+        (story_id, story_id, SNAPSHOT_KEEP),
     )
     apply_characters(db, story_id, changes.get("characters"), turn)
     apply_scene(db, story_id, changes.get("scene"), turn)
     apply_events(db, story_id, changes.get("events"), turn)
     db.commit()
     maybe_compact(db, story_id, turn)
-    return jsonify(reply=narration, tokens_in=tokens_in, tokens_out=tokens_out)
+    return {"reply": narration, "tokens_in": tokens_in, "tokens_out": tokens_out}, 200
+
+
+@app.post("/api/stories/<int:story_id>/chat")
+def chat(story_id):
+    text = ((request.get_json(silent=True) or {}).get("text") or "").strip()
+    if not text:
+        return jsonify(error="Tin nhắn trống."), 400
+    payload, status = run_turn(get_db(), story_id, text)
+    return jsonify(payload), status
+
+
+@app.delete("/api/stories/<int:story_id>/last")
+def delete_last(story_id):
+    """Xoá lượt cuối; trả lời người chơi về để giao diện đưa vào ô soạn (dùng cho "sửa")."""
+    undone = undo_last_turn(get_db(), story_id)
+    if not undone:
+        return jsonify(error="Chưa có lượt nào để xoá."), 404
+    return jsonify(text=undone[0], exact=undone[1])
+
+
+@app.post("/api/stories/<int:story_id>/regenerate")
+def regenerate(story_id):
+    """Xoá lượt cuối rồi chạy lại với cùng lời người chơi. Nếu AI lỗi, trả lời người chơi về để gửi lại."""
+    db = get_db()
+    undone = undo_last_turn(db, story_id)
+    if not undone:
+        return jsonify(error="Chưa có lượt nào để tạo lại."), 404
+    payload, status = run_turn(db, story_id, undone[0])
+    if status != 200:
+        payload["text"] = undone[0]
+    return jsonify(payload), status
+
+
+def _char_out(r):
+    return {"id": r["id"], "name": r["name"], "traits": r["traits"], "stats": json.loads(r["stats_json"])}
 
 
 @app.get("/api/stories/<int:story_id>/characters")
 def get_characters(story_id):
     rows = get_db().execute(
-        "SELECT name, traits, stats_json FROM characters WHERE story_id = ? ORDER BY id", (story_id,)
+        "SELECT id, name, traits, stats_json FROM characters WHERE story_id = ? ORDER BY id", (story_id,)
     ).fetchall()
-    return jsonify([{"name": r["name"], "traits": r["traits"], "stats": json.loads(r["stats_json"])} for r in rows])
+    return jsonify([_char_out(r) for r in rows])
 
 
 @app.get("/api/stories/<int:story_id>/memory")
@@ -433,10 +572,206 @@ def get_memory(story_id):
     if not story:
         return jsonify(error="Không tìm thấy truyện."), 404
     events = db.execute(
-        "SELECT turn, text, importance, location, summarized FROM events WHERE story_id = ? ORDER BY turn, id",
+        "SELECT id, turn, text, importance, location, summarized FROM events WHERE story_id = ? ORDER BY turn, id",
         (story_id,),
     ).fetchall()
     return jsonify(summary=story["summary"], scene=json.loads(story["scene_json"]), events=[dict(e) for e in events])
+
+
+# ---------- Giai đoạn 7: sửa tay nhân vật/sự kiện, xuất/nhập truyện ----------
+# Sự kiện ghi tay có turn = 0: luôn đủ điều kiện truy xuất và không bị xoá khi hoàn tác một lượt.
+
+def _story_exists(db, story_id):
+    return db.execute("SELECT 1 FROM stories WHERE id = ?", (story_id,)).fetchone() is not None
+
+
+def _json_body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_stats(value):
+    return {str(k): v for k, v in value.items() if v is not None} if isinstance(value, dict) else {}
+
+
+def _importance(value):
+    return value if type(value) is int and 1 <= value <= 5 else 3
+
+
+@app.post("/api/stories/<int:story_id>/characters")
+def add_character(story_id):
+    db = get_db()
+    if not _story_exists(db, story_id):
+        return jsonify(error="Không tìm thấy truyện."), 404
+    data = _json_body()
+    name = unicodedata.normalize("NFC", str(data.get("name") or "").strip())
+    if not name:
+        return jsonify(error="Cần có tên nhân vật."), 400
+    if db.execute("SELECT 1 FROM characters WHERE story_id = ? AND name_key = ?", (story_id, _name_key(name))).fetchone():
+        return jsonify(error="Đã có nhân vật trùng tên."), 409
+    traits = data["traits"].strip() if isinstance(data.get("traits"), str) else ""
+    cur = db.execute(
+        "INSERT INTO characters (story_id, name, name_key, traits, stats_json) VALUES (?, ?, ?, ?, ?)",
+        (story_id, name, _name_key(name), traits, _dumps(_clean_stats(data.get("stats")))),
+    )
+    db.commit()
+    row = db.execute("SELECT id, name, traits, stats_json FROM characters WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(_char_out(row)), 201
+
+
+@app.patch("/api/stories/<int:story_id>/characters/<int:char_id>")
+def edit_character(story_id, char_id):
+    """Sửa tay: name, traits; stats được thay nguyên cả khối (nên có thể xoá chỉ số)."""
+    db = get_db()
+    row = db.execute(
+        "SELECT id, name, traits, stats_json FROM characters WHERE id = ? AND story_id = ?", (char_id, story_id)
+    ).fetchone()
+    if not row:
+        return jsonify(error="Không tìm thấy nhân vật."), 404
+    data = _json_body()
+    name = row["name"]
+    if isinstance(data.get("name"), str):
+        name = unicodedata.normalize("NFC", data["name"].strip())
+        if not name:
+            return jsonify(error="Tên nhân vật không được trống."), 400
+        if db.execute(
+            "SELECT 1 FROM characters WHERE story_id = ? AND name_key = ? AND id != ?", (story_id, _name_key(name), char_id)
+        ).fetchone():
+            return jsonify(error="Đã có nhân vật trùng tên."), 409
+    traits = data["traits"].strip() if isinstance(data.get("traits"), str) else row["traits"]
+    stats = _dumps(_clean_stats(data["stats"])) if "stats" in data else row["stats_json"]
+    db.execute(
+        "UPDATE characters SET name = ?, name_key = ?, traits = ?, stats_json = ? WHERE id = ?",
+        (name, _name_key(name), traits, stats, char_id),
+    )
+    db.commit()
+    return jsonify(_char_out(db.execute("SELECT id, name, traits, stats_json FROM characters WHERE id = ?", (char_id,)).fetchone()))
+
+
+@app.delete("/api/stories/<int:story_id>/characters/<int:char_id>")
+def delete_character(story_id, char_id):
+    db = get_db()
+    cur = db.execute("DELETE FROM characters WHERE id = ? AND story_id = ?", (char_id, story_id))
+    db.commit()
+    return ("", 204) if cur.rowcount else (jsonify(error="Không tìm thấy nhân vật."), 404)
+
+
+@app.post("/api/stories/<int:story_id>/events")
+def add_event(story_id):
+    db = get_db()
+    if not _story_exists(db, story_id):
+        return jsonify(error="Không tìm thấy truyện."), 404
+    data = _json_body()
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return jsonify(error="Cần có nội dung sự kiện."), 400
+    location = data["location"].strip() if isinstance(data.get("location"), str) else ""
+    keys = [_name_key(n) for n in _names(data.get("characters"))]
+    cur = db.execute(
+        "INSERT INTO events (story_id, turn, text, importance, location, char_keys) VALUES (?, 0, ?, ?, ?, ?)",
+        (story_id, text, _importance(data.get("importance")), location, _dumps(keys)),
+    )
+    db.commit()
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.patch("/api/stories/<int:story_id>/events/<int:event_id>")
+def edit_event(story_id, event_id):
+    db = get_db()
+    row = db.execute(
+        "SELECT text, importance, location FROM events WHERE id = ? AND story_id = ?", (event_id, story_id)
+    ).fetchone()
+    if not row:
+        return jsonify(error="Không tìm thấy sự kiện."), 404
+    data = _json_body()
+    text = data["text"].strip() if isinstance(data.get("text"), str) else row["text"]
+    if not text:
+        return jsonify(error="Nội dung sự kiện không được trống."), 400
+    importance = _importance(data["importance"]) if "importance" in data else row["importance"]
+    location = data["location"].strip() if isinstance(data.get("location"), str) else row["location"]
+    db.execute("UPDATE events SET text = ?, importance = ?, location = ? WHERE id = ?", (text, importance, location, event_id))
+    db.commit()
+    return jsonify(id=event_id, text=text, importance=importance, location=location)
+
+
+@app.delete("/api/stories/<int:story_id>/events/<int:event_id>")
+def delete_event(story_id, event_id):
+    db = get_db()
+    cur = db.execute("DELETE FROM events WHERE id = ? AND story_id = ?", (event_id, story_id))
+    db.commit()
+    return ("", 204) if cur.rowcount else (jsonify(error="Không tìm thấy sự kiện."), 404)
+
+
+EXPORT_VERSION = 1
+
+
+@app.get("/api/stories/<int:story_id>/export")
+def export_story(story_id):
+    db = get_db()
+    story = db.execute("SELECT title, system_prompt, summary, scene_json FROM stories WHERE id = ?", (story_id,)).fetchone()
+    if not story:
+        return jsonify(error="Không tìm thấy truyện."), 404
+    q = lambda sql: [dict(r) for r in db.execute(sql, (story_id,))]
+    data = {
+        "version": EXPORT_VERSION, "title": story["title"], "system_prompt": story["system_prompt"],
+        "summary": story["summary"], "scene": json.loads(story["scene_json"]),
+        "messages": q("SELECT role, content, tokens_in, tokens_out FROM messages WHERE story_id = ? ORDER BY id"),
+        "characters": [
+            {"name": r["name"], "traits": r["traits"], "stats": json.loads(r["stats_json"]), "last_turn": r["last_turn"]}
+            for r in db.execute(
+                "SELECT name, traits, stats_json, last_turn FROM characters WHERE story_id = ? ORDER BY id", (story_id,)
+            )
+        ],
+        "events": [
+            {**r, "char_keys": json.loads(r["char_keys"])}
+            for r in q("SELECT turn, text, importance, location, char_keys, summarized FROM events WHERE story_id = ? ORDER BY id")
+        ],
+    }
+    filename = quote(f"{story['title']}.json")
+    return Response(
+        json.dumps(data, ensure_ascii=False, indent=1), mimetype="application/json",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@app.post("/api/stories/import")
+def import_story():
+    """Nhập truyện từ file xuất ra. Mục sai định dạng bị bỏ qua; luôn tạo truyện mới, không ghi đè truyện cũ."""
+    data = _json_body()
+    if data.get("version") != EXPORT_VERSION or not isinstance(data.get("title"), str) or not data["title"].strip():
+        return jsonify(error="File không phải truyện xuất từ web này (thiếu version/title)."), 400
+    db = get_db()
+    scene = data["scene"] if isinstance(data.get("scene"), dict) else {}
+    str_or = lambda v: v if isinstance(v, str) else ""
+    sid = db.execute(
+        "INSERT INTO stories (title, system_prompt, summary, scene_json) VALUES (?, ?, ?, ?)",
+        (data["title"].strip(), str_or(data.get("system_prompt")), str_or(data.get("summary")), _dumps(scene)),
+    ).lastrowid
+    tok = lambda v: v if type(v) is int else None
+    for m in _as_list(data.get("messages")):
+        if isinstance(m, dict) and m.get("role") in ("user", "model") and isinstance(m.get("content"), str):
+            db.execute(
+                "INSERT INTO messages (story_id, role, content, tokens_in, tokens_out) VALUES (?, ?, ?, ?, ?)",
+                (sid, m["role"], m["content"], tok(m.get("tokens_in")), tok(m.get("tokens_out"))),
+            )
+    for c in _as_list(data.get("characters")):
+        name = unicodedata.normalize("NFC", c["name"].strip()) if isinstance(c, dict) and isinstance(c.get("name"), str) else ""
+        if name:
+            db.execute(
+                "INSERT OR IGNORE INTO characters (story_id, name, name_key, traits, stats_json, last_turn) VALUES (?, ?, ?, ?, ?, ?)",
+                (sid, name, _name_key(name), str_or(c.get("traits")), _dumps(_clean_stats(c.get("stats"))),
+                 c["last_turn"] if type(c.get("last_turn")) is int else 0),
+            )
+    for e in _as_list(data.get("events")):
+        if isinstance(e, dict) and isinstance(e.get("text"), str) and e["text"].strip():
+            db.execute(
+                "INSERT INTO events (story_id, turn, text, importance, location, char_keys, summarized) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (sid, e["turn"] if type(e.get("turn")) is int and e["turn"] >= 0 else 0, e["text"].strip(),
+                 _importance(e.get("importance")), str_or(e.get("location")),
+                 _dumps([k for k in _as_list(e.get("char_keys")) if isinstance(k, str)]), 1 if e.get("summarized") else 0),
+            )
+    db.commit()
+    return jsonify(id=sid, title=data["title"].strip()), 201
 
 
 if __name__ == "__main__":
