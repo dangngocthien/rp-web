@@ -14,7 +14,7 @@ A.BASE = tmp  # config.json lấy từ thư mục tạm
 A.init_db()
 c = A.app.test_client()
 
-calls, queue, summary_calls = [], [], []
+calls, queue, summary_calls, extract_calls = [], [], [], []
 fail_summary = False
 
 
@@ -35,12 +35,32 @@ def gemini_text(text, usage=(100, 130)):
 
 
 def gemini_json(narration, **state):
-    return gemini_text(json.dumps({"narration": narration, "state_changes": state}))
+    """Dựng trả lời kiểu mới (truyện + khối trạng thái) từ dict trạng thái cũ, để giữ các test cũ."""
+    lines = []
+    for c in state.get("characters", []):
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"].strip():
+            continue
+        parts = [c["name"]] + ([f"traits={c['traits']}"] if c.get("traits") else [])
+        if isinstance(c.get("stats"), dict):
+            parts += [f"{k}={v}" for k, v in c["stats"].items()]
+        lines.append("@nv " + " | ".join(parts))
+    for e in state.get("events", []):
+        if not isinstance(e, dict) or not isinstance(e.get("text"), str):
+            continue
+        lines.append(f"@sk {e.get('importance', 3)} | {e.get('location', '')} | {', '.join(e.get('characters', []))} | {e['text']}")
+    sc = state.get("scene")
+    if isinstance(sc, dict):
+        lines.append(f"@canh {sc.get('location', '')} | {', '.join(sc.get('present', []))}")
+    return gemini_text(narration + "\n===TRANG_THAI===\n" + "\n".join(lines))
 
 
 def fake_post(url, headers, json, timeout):
     calls.append((url, headers, json))
-    if "generationConfig" not in json:  # lệnh gọi tóm tắt (không ép JSON)
+    sys_text = json.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
+    if sys_text.startswith(A.EXTRACT_PROMPT[:30]):  # lệnh trích trạng thái dự phòng
+        extract_calls.append(json)
+        return gemini_text("{}")
+    if sys_text.startswith(A.SUMMARY_PROMPT[:30]):  # lệnh gọi tóm tắt
         summary_calls.append(json)
         if fail_summary:
             return Resp(ok=False, status_code=429, payload={"error": {"message": "quota"}})
@@ -77,7 +97,9 @@ def play(sid, text="x", narration="ok", **state):
 
 
 def last_chat():  # lệnh gọi chat gần nhất (bỏ qua lệnh gọi tóm tắt)
-    return next(c_[2] for c_ in reversed(calls) if "generationConfig" in c_[2])
+    skip = (A.EXTRACT_PROMPT[:30], A.SUMMARY_PROMPT[:30])
+    return next(c_[2] for c_ in reversed(calls)
+                if not c_[2].get("systemInstruction", {}).get("parts", [{}])[0].get("text", "").startswith(skip))
 
 
 def block():  # tin cuối gửi cho AI: các khối ngữ cảnh + lời người chơi
@@ -109,9 +131,9 @@ r = play(sid, "xin chào", "Bạn bước vào quán.", characters=[
 assert r.get_json() == {"reply": "Bạn bước vào quán.", "tokens_in": 100, "tokens_out": 30}
 url, headers, body = calls[-1]
 assert url.endswith("gemini-3.5-flash-lite:generateContent") and headers["x-goog-api-key"] == "k"
-assert body["generationConfig"]["responseMimeType"] == "application/json"
-assert system().startswith("luật") and "narration" in system()
-assert "[Nhân vật liên quan]\n(chưa có)" in block() and block().endswith("[Người chơi]\nxin chào")
+assert body["generationConfig"]["maxOutputTokens"] == A.MAX_OUTPUT_TOKENS and "responseMimeType" not in body["generationConfig"]
+assert system().startswith("luật") and "===TRANG_THAI===" in system()
+assert "[Nhân vật liên quan]\n(chưa có)" in block() and block().endswith("[Người chơi]\nxin chào" + A.TURN_REMINDER)
 chars = characters(sid)
 assert set(chars) == {"Lan", "Bạn"}
 assert chars["Lan"]["stats"] == {"hp": 10, "mood": "vui"} and chars["Lan"]["traits"] == "chủ quán"
@@ -133,16 +155,19 @@ assert len(chars) == 3 and chars["Ân"]["stats"] == {"hp": 4}
 play(sid, characters=["x", {"name": " "}, {"stats": {}}, {"name": "Tuấn", "stats": "hỏng"}])
 chars = characters(sid)
 assert len(chars) == 4 and chars["Tuấn"]["stats"] == {}
-queue.append(gemini_text(json.dumps({"narration": "Không có state.", "state_changes": "linh tinh"})))
-assert chat(sid).get_json()["reply"] == "Không có state."
+queue.append(gemini_text("Không có khối trạng thái."))
+ne = len(extract_calls)
+assert chat(sid).get_json()["reply"] == "Không có khối trạng thái." and len(extract_calls) == ne + 1  # dự phòng trích trạng thái
+queue.append(gemini_json("Có khối."))
+assert chat(sid).get_json()["reply"] == "Có khối." and len(extract_calls) == ne + 1  # có khối thì không gọi thêm
 
-# JSON hỏng: thử lại một lần; hỏng hai lần thì báo lỗi và không lưu
+# Không có truyện (chỉ có khối trạng thái): thử lại một lần; hai lần thì báo lỗi và không lưu
 n = len(messages(sid))
-queue[:] = [gemini_text("không phải json"), gemini_json("Thử lại được.")]
+queue[:] = [gemini_text("===TRANG_THAI==="), gemini_json("Thử lại được.")]
 assert chat(sid).get_json()["reply"] == "Thử lại được." and not queue
 n += 2
 assert len(messages(sid)) == n
-queue[:] = [gemini_text("{hỏng"), gemini_text(json.dumps({"state_changes": {}}))]
+queue[:] = [gemini_text("===TRANG_THAI===\n@canh a | b"), gemini_text("===TRANG_THAI===")]
 assert chat(sid).status_code == 502 and len(messages(sid)) == n
 queue.clear()
 
@@ -185,9 +210,10 @@ for t in range(2, 8):
     text = "Tôi hỏi thăm Xa" if t == 7 else "đi dạo"
     play(s2, text)
     seen[t] = block()
-# Sự kiện chỉ vào prompt khi đã ra khỏi cửa sổ gần đây (lượt 1 xuất hiện từ lượt 5)
-assert "(lượt 1)" not in seen[3] and "(lượt 1)" not in seen[4]
-assert "(lượt 1) Bạn gặp Lan ở quán" in seen[5]
+# Sự kiện chỉ vào prompt khi đã ra khỏi cửa sổ gần đây (lượt 1 xuất hiện từ lượt RECENT_TURNS + 2)
+first = A.RECENT_TURNS + 2
+assert all("(lượt 1)" not in seen[t] for t in range(2, first))
+assert "(lượt 1) Bạn gặp Lan ở quán" in seen[first]
 # Người có mặt thì kèm chỉ số; người khác chỉ có tên trong danh sách nhắc
 assert "- Lan | chủ quán |" in seen[6] and "- Bạn |" in seen[6]
 assert "- Xa |" not in seen[6] and "[Nhân vật khác đã biết] " in seen[6] and "Xa" in seen[6].split("[Nhân vật khác đã biết]")[1].split("\n")[0]
@@ -206,34 +232,35 @@ assert all(m["tokens_in"] == 100 for m in messages(s2) if m["role"] == "model")
 # ===== Giai đoạn 4: nén ký ức, và prompt không phình =====
 s3 = new_story()
 sizes = {}
+c1, c2 = A.COMPACT_AT + A.RECENT_TURNS, 2 * A.COMPACT_AT + A.RECENT_TURNS  # lượt nén lần 1 và lần 2
 for t in range(1, 41):
-    if t == 27:
+    if t == c2:
         fail_summary = True  # lần nén này lỗi: lượt vẫn thành công, bản tóm tắt giữ nguyên
-    if t == 28:
+    if t == c2 + 1:
         fail_summary = False
     play(s3, "tiếp tục", characters=[{"name": f"NPC{t}", "stats": {"hp": t}}],
          events=[{"text": f"Sự kiện số {t}", "importance": 5 if t == 5 else 2}])
     sizes[t] = len(json.dumps(last_chat()))
-    if t == 14:
+    if t == c1 - 1:
         assert len(summary_calls) == 0 and memory(s3)["summary"] == ""
-    if t == 15:  # đủ 12 sự kiện cũ (lượt 1-12) -> nén đúng một lần
+    if t == c1:  # đủ 12 sự kiện cũ (lượt 1-12) -> nén đúng một lần
         assert len(summary_calls) == 1 and memory(s3)["summary"] == "Tóm tắt giả #1"
         folded = [e["turn"] for e in memory(s3)["events"] if e["summarized"]]
         assert folded == list(range(1, 13))
         assert "Tóm tắt hiện tại:\n(trống)" in summary_calls[0]["contents"][0]["parts"][0]["text"]
         assert "Sự kiện số 1\n" in summary_calls[0]["contents"][0]["parts"][0]["text"]
-    if t == 16:
+    if t == c1 + 1:
         assert system().endswith("[Tóm tắt truyện đến nay]\nTóm tắt giả #1")
     if t == 20:
         assert len(summary_calls) == 1
         b = block()
         assert "(lượt 5) Sự kiện số 5" in b          # sự kiện quan trọng vẫn được truy xuất dù đã tóm tắt
         assert "(lượt 1)" not in b and "(lượt 2)" not in b  # sự kiện vụn đã nằm trong tóm tắt
-    if t == 27:
+    if t == c2:
         assert memory(s3)["summary"] == "Tóm tắt giả #1"
         assert not any(e["summarized"] for e in memory(s3)["events"] if e["turn"] >= 13)
         assert "Tóm tắt giả #1" in system()
-    if t == 28:  # thử lại thành công ở lượt sau
+    if t == c2 + 1:  # thử lại thành công ở lượt sau
         assert memory(s3)["summary"] == f"Tóm tắt giả #{len(summary_calls)}" and len(summary_calls) > 1
 final = block()
 assert final.count("\n- (lượt ") <= A.EVENT_LIMIT

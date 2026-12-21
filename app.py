@@ -12,12 +12,14 @@ from flask import Flask, Response, g, jsonify, request, send_from_directory
 BASE = Path(__file__).parent
 DB_PATH = BASE / "roleplay.db"
 
-RECENT_TURNS = 3      # số lượt gần nhất gửi nguyên văn cho AI
+RECENT_TURNS = 2      # số lượt gần nhất gửi nguyên văn cho AI (truyện dài thì mỗi lượt rất tốn input)
 EVENT_LIMIT = 6       # số sự kiện cũ liên quan nhất gửi kèm mỗi lượt
 ROSTER_LIMIT = 30     # số tên nhân vật "khác" gửi kèm (chỉ tên, không chỉ số)
 COMPACT_AT = 12       # đủ bấy nhiêu sự kiện cũ chưa tóm tắt thì nén vào bản tóm tắt
 KEEP_IMPORTANCE = 4   # sự kiện từ mức này trở lên vẫn được truy xuất dù đã tóm tắt
 MAX_EVENTS_PER_TURN = 3
+MAX_OUTPUT_TOKENS = 4096   # trần token ra mỗi lượt (đổi bằng "max_output_tokens" trong config.json)
+STATE_MARK = re.compile(r"^[ \t]*={2,}[ \t]*TRANG_THAI[ \t]*={2,}[ \t]*$", re.M)
 RETRY_WAIT_MAX = 45   # 429: chờ tối đa bấy nhiêu giây mỗi lần; yêu cầu chờ lâu hơn thì báo lỗi luôn
 RETRY_TIMES = 3       # số lần thử lại tối đa cho 429 và lỗi 5xx
 _sleep = time.sleep   # tách riêng để test thay bằng hàm không chờ
@@ -28,22 +30,26 @@ FORMAT_PROMPT = """
 
 CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đến nay (nếu có, ở cuối hướng dẫn này), (vài lượt gần nhất là các tin trước đó), và trong tin của người chơi: [Cảnh hiện tại], [Nhân vật liên quan], [Nhân vật khác đã biết], [Sự kiện liên quan]. Đó là toàn bộ trí nhớ của bạn: dùng để giữ nhất quán, đừng nhắc lại nguyên văn các khối đó.
 
-ĐỊNH DẠNG TRẢ LỜI: chỉ trả về một đối tượng JSON, đúng cấu trúc sau:
-{"narration": "phần truyện kể tiếp", "state_changes": {"characters": [{"name": "tên nhân vật", "traits": "một dòng về tính cách/vai trò", "stats": {"tên chỉ số": giá trị}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên", "tên"]}], "scene": {"location": "địa điểm", "present": ["tên", "tên"]}}}
+ĐỊNH DẠNG TRẢ LỜI (KHÔNG dùng JSON): viết phần truyện bằng chữ thường, tự do, rồi một dòng đúng như sau, rồi khối trạng thái:
+===TRANG_THAI===
+@nv Tên nhân vật | traits=một dòng tính cách/vai trò | tên chỉ số=giá trị | tên chỉ số=giá trị
+@sk 3 | địa điểm | tên, tên | một câu ngắn về sự kiện (số đầu là độ quan trọng 1-5)
+@canh địa điểm | tên, tên
+Mỗi dòng @ là một mục; dòng nào không có gì để ghi thì bỏ hẳn dòng đó. Khối trạng thái luôn ở CUỐI, không viết gì sau nó, và không viết lại truyện trong đó. Lượt nào không có thay đổi gì vẫn phải có dòng ===TRANG_THAI=== (để trống phía dưới).
 
 Quy tắc:
-- narration là toàn bộ phần truyện hiển thị cho người chơi. Mỗi lượt kể theo trình tự: dựng cảnh (khung cảnh, giác quan, bầu không khí), những người và NPC xung quanh (đang làm gì, nói gì, cử chỉ), phản ứng của thế giới trước hành động của người chơi, rồi dừng ở lúc người chơi cần quyết định. Không tóm tắt, không nhảy cóc. Độ dài và văn phong theo luật chơi của truyện.
-- characters chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
+- Phần truyện (trước dòng ===TRANG_THAI===) là toàn bộ phần hiển thị cho người chơi. Mỗi lượt viết DÀI, tối thiểu 500 từ (trừ khi luật chơi yêu cầu độ dài khác): dựng cảnh (khung cảnh, giác quan, bầu không khí), những người và NPC xung quanh (đang làm gì, nói gì, cử chỉ), phản ứng của thế giới trước hành động của người chơi, rồi dừng ở lúc người chơi cần quyết định. Không tóm tắt, không nhảy cóc, không kết thúc sớm. Văn phong theo luật chơi của truyện. Dành phần lớn lượng chữ cho truyện; khối trạng thái phải thật ngắn.
+- @nv chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
 - Chỉ số: nhân vật đã có chỉ số nào thì dùng lại ĐÚNG tên chỉ số đó (giữ nguyên cách viết), không đặt tên khác cho cùng một thứ. Chỉ thêm chỉ số mới khi thật sự cần.
-- events: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. importance: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì để mảng rỗng.
-- scene: chỉ ghi khi địa điểm hoặc những người có mặt thay đổi, và ở lượt đầu tiên. present luôn gồm cả nhân vật của người chơi.
-- Dùng đúng tên trong danh sách nhân vật đã cho. Không có gì thay đổi thì dùng mảng rỗng hoặc bỏ qua khoá đó.
+- @sk: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. Độ quan trọng: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì không ghi dòng @sk.
+- @canh: chỉ ghi khi địa điểm hoặc những người có mặt thay đổi, và ở lượt đầu tiên. Danh sách người có mặt luôn gồm cả nhân vật của người chơi.
+- Dùng đúng tên trong danh sách nhân vật đã cho. Không có gì thay đổi thì bỏ dòng đó.
 
 CHỈ SỐ VÀ TRẠNG THÁI (áp dụng cho mọi truyện):
-- Mọi thứ thuộc về trạng thái của nhân vật (chỉ số, cấp độ/cảnh giới, mức độ, tiền, vật phẩm đang giữ, mục tiêu hiện tại, quan hệ...) CHỈ được lưu ở state_changes.characters[].stats. narration là truyện kể và phần hiển thị, không phải nơi lưu trạng thái.
-- Nếu luật chơi yêu cầu in bảng trạng thái hoặc thông tin ở đầu/cuối lượt, đặt bảng đó trong narration như chữ để người chơi đọc. Số liệu trong bảng phải lấy từ stats và khớp với stats của lượt này. Bảng không thay cho stats.
-- Lượt nào có chỉ số đổi thì ghi giá trị mới vào stats. Không để narration nói một đằng, stats một nẻo.
-- Giá trị trong stats là số hoặc chuỗi ngắn (dưới khoảng 60 ký tự). Mô tả dài đưa vào traits hoặc events."""
+- Mọi thứ thuộc về trạng thái của nhân vật (chỉ số, cấp độ/cảnh giới, mức độ, tiền, vật phẩm đang giữ, mục tiêu hiện tại, quan hệ...) CHỈ được lưu ở các dòng @nv (dạng tên chỉ số=giá trị). Phần truyện là chữ để đọc, không phải nơi lưu trạng thái.
+- Nếu luật chơi yêu cầu in bảng trạng thái hoặc thông tin ở đầu/cuối lượt, đặt bảng đó trong phần truyện như chữ để người chơi đọc. Số liệu trong bảng phải khớp với các dòng @nv của lượt này. Bảng không thay cho dòng @nv.
+- Lượt nào có chỉ số đổi thì ghi giá trị mới vào dòng @nv. Không để truyện nói một đằng, @nv một nẻo.
+- Giá trị chỉ số là số hoặc chuỗi ngắn (dưới khoảng 60 ký tự). Mô tả dài đưa vào traits hoặc @sk. Giá trị không được chứa ký tự |."""
 
 SUMMARY_PROMPT = """Bạn là người ghi biên niên sử cho một truyện nhập vai. Hãy hợp nhất bản tóm tắt hiện tại với các sự kiện mới thành MỘT bản tóm tắt mới.
 - Giữ mọi mốc quan trọng: quyết định lớn, quan hệ giữa các nhân vật, lời hứa, bí mật, vật phẩm quan trọng, mục tiêu đang theo đuổi.
@@ -152,8 +158,12 @@ def call_gemini(system_prompt, history, json_mode=True, retry=True):
     cfg = load_config()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['model']}:generateContent"
     body = {"contents": [{"role": role, "parts": [{"text": text}]} for role, text in history]}
+    gen = {"maxOutputTokens": int(cfg.get("max_output_tokens", MAX_OUTPUT_TOKENS))}
+    if cfg.get("thinking_level"):  # tuỳ chọn, ví dụ "minimal": bớt token suy nghĩ để dành cho chữ
+        gen["thinkingConfig"] = {"thinkingLevel": cfg["thinking_level"]}
     if json_mode:
-        body["generationConfig"] = {"responseMimeType": "application/json"}
+        gen["responseMimeType"] = "application/json"
+    body["generationConfig"] = gen
     if system_prompt:
         body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
     for attempt in range(RETRY_TIMES + 1):
@@ -195,26 +205,97 @@ def call_gemini(system_prompt, history, json_mode=True, retry=True):
     return text, tokens
 
 
+def _num(v):
+    for conv in (int, float):
+        try:
+            return conv(v)
+        except ValueError:
+            pass
+    return v
+
+
+def _bar_split(text, n):
+    return [x.strip() for x in text.split("|", n - 1)]
+
+
+def parse_state(block):
+    """Đọc khối trạng thái (các dòng @nv / @sk / @canh) thành dict cùng dạng JSON cũ. Dòng sai bị bỏ qua."""
+    chars, events, scene = [], [], None
+    for line in block.splitlines():
+        line = line.strip().lstrip("`").strip()
+        if line.startswith("@nv "):
+            parts = [x.strip() for x in line[4:].split("|")]
+            if not parts[0]:
+                continue
+            c, stats = {"name": parts[0]}, {}
+            for part in parts[1:]:
+                k, eq, v = part.partition("=")
+                k, v = k.strip(), v.strip()
+                if not eq or not k or not v:
+                    continue
+                if k.lower() == "traits":
+                    c["traits"] = v
+                else:
+                    stats[k] = _num(v)
+            if stats:
+                c["stats"] = stats
+            chars.append(c)
+        elif line.startswith("@sk "):
+            parts = _bar_split(line[4:], 4)
+            if len(parts) == 4 and parts[3]:
+                imp = parts[0] if parts[0].isdigit() else 3
+                events.append({"text": parts[3], "importance": int(imp), "location": parts[1],
+                               "characters": [n.strip() for n in parts[2].split(",") if n.strip()]})
+        elif line.startswith("@canh "):
+            parts = _bar_split(line[6:], 2)
+            scene = {"location": parts[0], "present": [n.strip() for n in parts[1].split(",") if n.strip()] if len(parts) > 1 else []}
+    out = {}
+    if chars:
+        out["characters"] = chars
+    if events:
+        out["events"] = events
+    if scene:
+        out["scene"] = scene
+    return out
+
+
 def parse_reply(raw):
-    """Trả về (narration, state_changes). Ném ValueError nếu không dùng được."""
-    data = json.loads(raw)  # JSONDecodeError là một ValueError
-    narration = data.get("narration") if isinstance(data, dict) else None
-    if not isinstance(narration, str) or not narration.strip():
-        raise ValueError("thiếu narration")
-    changes = data.get("state_changes")
-    return narration.strip(), changes if isinstance(changes, dict) else {}
+    """Trả về (narration, state_changes, có_khối_trạng_thái). Ném ValueError nếu không có truyện."""
+    m = STATE_MARK.search(raw)
+    story, block = (raw[:m.start()], raw[m.end():]) if m else (raw, "")
+    story = story.strip()
+    if not story:
+        raise ValueError("thiếu truyện")
+    return story, parse_state(block), bool(m)
+
+
+TURN_REMINDER = "\n\n[Nhắc: viết truyện tối thiểu 500 từ, rồi dòng ===TRANG_THAI=== và các dòng @nv/@sk/@canh.]"
+
+EXTRACT_PROMPT = """Đọc đoạn truyện và trạng thái đã biết, rồi chỉ trả về JSON các thay đổi xảy ra trong đoạn truyện:
+{"characters": [{"name": "tên", "traits": "một dòng, chỉ khi mới/đổi", "stats": {"tên chỉ số": giá trị mới}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên"]}], "scene": {"location": "địa điểm", "present": ["tên"]}}
+Chỉ ghi nhân vật mới hoặc có chỉ số/đặc điểm thay đổi; dùng đúng tên và tên chỉ số đã biết; 0-2 sự kiện thật sự đáng nhớ; scene chỉ khi đổi. Không có gì thì dùng {}."""
+
+
+def extract_state(story, context):
+    """Dự phòng khi AI quên khối trạng thái: một lệnh nhỏ trích thay đổi từ truyện vừa viết. Lỗi thì bỏ qua."""
+    try:
+        raw, _ = call_gemini(EXTRACT_PROMPT, [("user", f"{context}\n\n[Truyện vừa viết]\n{story}")], retry=False)
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (GeminiError, ValueError):
+        return {}
 
 
 def generate(system_prompt, history):
-    # JSON hỏng thì thử lại một lần; lỗi từ Gemini (429...) không thử lại ở đây.
+    # Hết truyện (rỗng) thì thử lại một lần; lỗi từ Gemini (429...) không thử lại ở đây.
     for _ in range(2):
         try:
-            raw, tokens = call_gemini(system_prompt, history)
-            narration, changes = parse_reply(raw)
-            return narration, changes, tokens
+            raw, tokens = call_gemini(system_prompt, history, json_mode=False)
+            story, changes, has_state = parse_reply(raw)
+            return story, changes, has_state, tokens
         except ValueError:
             pass
-    raise GeminiError("AI trả về dữ liệu sai định dạng hai lần liên tiếp. Thử gửi lại.")
+    raise GeminiError("AI trả về nội dung rỗng hai lần liên tiếp. Thử gửi lại.")
 
 
 def _dumps(obj):
@@ -495,12 +576,14 @@ def run_turn(db, story_id, text):
     ).fetchall()
     history = [(r["role"], r["content"]) for r in reversed(rows)]
     system_prompt, user_block = build_context(db, story_id, story, text, turn)
-    history.append(("user", user_block))
+    history.append(("user", user_block + TURN_REMINDER))
 
     try:
-        narration, changes, (tokens_in, tokens_out) = generate(system_prompt, history)
+        narration, changes, has_state, (tokens_in, tokens_out) = generate(system_prompt, history)
     except GeminiError as e:
         return {"error": str(e)}, e.status
+    if not has_state:  # AI quên/hỏng khối trạng thái: trích bằng lệnh nhỏ để DB không bị bỏ sót
+        changes = extract_state(narration, user_block)
 
     # Chỉ lưu khi AI đã trả lời thành công, để lượt lỗi không làm lệch lịch sử.
     snapshot = take_snapshot(db, story_id)

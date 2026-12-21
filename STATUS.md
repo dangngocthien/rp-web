@@ -3,6 +3,13 @@
 **Cập nhật:** 2026-12-20
 **Giai đoạn hiện tại:** 1-7 đã code xong, chờ bạn chơi thử với API key thật và xem giao diện trên trình duyệt.
 
+## Đổi định dạng trả lời (2026-12-21)
+- **Bỏ JSON bao ngoài.** AI viết truyện bằng chữ thường (tối thiểu 500 từ), rồi dòng `===TRANG_THAI===` và các dòng `@nv Tên | traits=.. | chỉ số=giá trị`, `@sk 3 | địa điểm | tên, tên | câu sự kiện`, `@canh địa điểm | tên, tên`. `parse_state` đọc thành dict cùng dạng cũ nên `apply_*`, truy xuất, nén, hoàn tác không đổi.
+- **Dự phòng:** thiếu dấu phân cách / khối hỏng thì `extract_state` gọi một lệnh nhỏ (JSON) trích thay đổi từ truyện vừa viết; lỗi thì bỏ qua, truyện vẫn hiện.
+- `generationConfig` luôn có `maxOutputTokens` (mặc định 4096, đổi bằng `max_output_tokens` trong config.json); `thinking_level` (ví dụ "minimal") là tuỳ chọn trong config.json, chưa bật mặc định vì chưa thử với model thật.
+- `RECENT_TURNS` 3 → 2 để giảm input khi mỗi lượt dài. Lượt nào có nhắc `TURN_REMINDER` ở cuối tin người chơi.
+- **Chưa kiểm tra với Gemini thật:** model có tuân thủ ≥500 từ và luôn kèm khối trạng thái không (xem số lần gọi dự phòng khi chơi).
+
 ## Giai đoạn 5-7 (mới)
 - **429/5xx tự thử lại** (tối đa `RETRY_TIMES`=3): 429 chờ đúng `retryDelay` Gemini báo (≤ `RETRY_WAIT_MAX`=45s); hết hạn mức ngày hoặc phải chờ lâu hơn thì báo lỗi ngay. Lệnh nén không tự thử lại.
 - **Hoàn tác lượt cuối**: mỗi lượt lưu snapshot (nhân vật, cảnh, tóm tắt, cờ sự kiện) ở tin AI, giữ `SNAPSHOT_KEEP`=5 lượt gần nhất. `DELETE /api/stories/<id>/last` (xoá, hoặc "Sửa lời bạn" đưa chữ về ô soạn), `POST .../regenerate` (tạo lại). Lượt cũ hơn 5 thì chỉ xoá tin nhắn và sự kiện, giao diện có báo.
