@@ -32,7 +32,7 @@ CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đ�
 {"narration": "phần truyện kể tiếp", "state_changes": {"characters": [{"name": "tên nhân vật", "traits": "một dòng về tính cách/vai trò", "stats": {"tên chỉ số": giá trị}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên", "tên"]}], "scene": {"location": "địa điểm", "present": ["tên", "tên"]}}}
 
 Quy tắc:
-- narration là toàn bộ phần truyện hiển thị cho người chơi.
+- narration là toàn bộ phần truyện hiển thị cho người chơi. Mỗi lượt kể theo trình tự: dựng cảnh (khung cảnh, giác quan, bầu không khí), những người và NPC xung quanh (đang làm gì, nói gì, cử chỉ), phản ứng của thế giới trước hành động của người chơi, rồi dừng ở lúc người chơi cần quyết định. Không tóm tắt, không nhảy cóc. Độ dài và văn phong theo luật chơi của truyện.
 - characters chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
 - Chỉ số: nhân vật đã có chỉ số nào thì dùng lại ĐÚNG tên chỉ số đó (giữ nguyên cách viết), không đặt tên khác cho cùng một thứ. Chỉ thêm chỉ số mới khi thật sự cần.
 - events: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. importance: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì để mảng rỗng.

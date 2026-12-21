@@ -51,3 +51,5 @@
 
 ## Tiếp theo
 Chơi thử với API key thật, ghi lại lỗi giao diện hoặc chỗ AI trả JSON lạ rồi sửa. Chưa làm: embedding.
+
+- Đã thêm quy định cấu trúc narration vào `FORMAT_PROMPT` (cảnh, NPC xung quanh, phản ứng thế giới, dừng chờ người chơi). Độ dài và văn phong để prompt của từng truyện quyết định.
