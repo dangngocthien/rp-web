@@ -22,10 +22,11 @@ MAX_OUTPUT_TOKENS = 4096   # trần token ra mỗi lượt (đổi bằng "max_o
 STATE_MARK = re.compile(r"^[ \t]*={2,}[ \t]*TRANG_THAI[ \t]*={2,}[ \t]*$", re.M)
 RETRY_WAIT_MAX = 45   # 429: chờ tối đa bấy nhiêu giây mỗi lần; yêu cầu chờ lâu hơn thì báo lỗi luôn
 RETRY_TIMES = 3       # số lần thử lại tối đa cho 429 và lỗi 5xx
+USAGE = []            # [lúc gọi, token vào, token ra] của các lệnh gọi Gemini trong 60 giây (chỉ lưu RAM)
 _sleep = time.sleep   # tách riêng để test thay bằng hàm không chờ
 SNAPSHOT_KEEP = 5     # số lượt gần nhất có thể hoàn tác chính xác (xoá/tạo lại)
 
-# Nối sau luật chơi của từng truyện (không lưu trong DB, nên sửa ở đây là áp dụng cho mọi truyện).
+# Chỉ mô tả cách web hoạt động; luật chơi của truyện nối phía sau (không lưu trong DB).
 FORMAT_PROMPT = """
 
 CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đến nay (nếu có, ở cuối hướng dẫn này), (vài lượt gần nhất là các tin trước đó), và trong tin của người chơi: [Cảnh hiện tại], [Nhân vật liên quan], [Nhân vật khác đã biết], [Sự kiện liên quan]. Đó là toàn bộ trí nhớ của bạn: dùng để giữ nhất quán, đừng nhắc lại nguyên văn các khối đó.
@@ -38,7 +39,7 @@ CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đ�
 Mỗi dòng @ là một mục; dòng nào không có gì để ghi thì bỏ hẳn dòng đó. Khối trạng thái luôn ở CUỐI, không viết gì sau nó, và không viết lại truyện trong đó. Lượt nào không có thay đổi gì vẫn phải có dòng ===TRANG_THAI=== (để trống phía dưới).
 
 Quy tắc:
-- Phần truyện (trước dòng ===TRANG_THAI===) là toàn bộ phần hiển thị cho người chơi. Mỗi lượt viết DÀI, tối thiểu 500 từ (trừ khi luật chơi yêu cầu độ dài khác): dựng cảnh (khung cảnh, giác quan, bầu không khí), những người và NPC xung quanh (đang làm gì, nói gì, cử chỉ), phản ứng của thế giới trước hành động của người chơi, rồi dừng ở lúc người chơi cần quyết định. Không tóm tắt, không nhảy cóc, không kết thúc sớm. Văn phong theo luật chơi của truyện. Dành phần lớn lượng chữ cho truyện; khối trạng thái phải thật ngắn.
+- Phần truyện (trước dòng ===TRANG_THAI===) là toàn bộ phần hiển thị cho người chơi. Cách kể, văn phong, độ dài, bố cục và nhân vật hoàn toàn theo luật chơi của truyện ở phần sau. Khối trạng thái phải thật ngắn.
 - @nv chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
 - Chỉ số: nhân vật đã có chỉ số nào thì dùng lại ĐÚNG tên chỉ số đó (giữ nguyên cách viết), không đặt tên khác cho cùng một thứ. Chỉ thêm chỉ số mới khi thật sự cần.
 - @sk: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. Độ quan trọng: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì không ghi dòng @sk.
@@ -152,6 +153,12 @@ def _retry_delay(err):
     return 10
 
 
+def recent_usage():
+    now = time.monotonic()
+    USAGE[:] = [u for u in USAGE if now - u[0] < 60]
+    return [{"age": now - t, "tokens_in": i, "tokens_out": o} for t, i, o in USAGE]
+
+
 def call_gemini(system_prompt, history, json_mode=True, retry=True):
     """Trả về (text, (token_vào, token_ra)); token là None nếu Gemini không báo.
     retry=True: 429 (chờ ngắn) và lỗi 5xx được tự thử lại vài lần."""
@@ -167,6 +174,8 @@ def call_gemini(system_prompt, history, json_mode=True, retry=True):
     if system_prompt:
         body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
     for attempt in range(RETRY_TIMES + 1):
+        call = [time.monotonic(), 0, 0]  # mỗi lần gửi, kể cả thử lại, tính một lượt
+        USAGE.append(call)
         try:
             r = requests.post(url, headers={"x-goog-api-key": cfg["api_key"]}, json=body, timeout=120)
         except requests.RequestException as e:
@@ -202,6 +211,7 @@ def call_gemini(system_prompt, history, json_mode=True, retry=True):
     prompt, total = usage.get("promptTokenCount"), usage.get("totalTokenCount")
     # token ra = tổng - vào, để tính cả token "suy nghĩ" của model (cũng bị tính tiền).
     tokens = (prompt, total - prompt) if isinstance(prompt, int) and isinstance(total, int) else (None, None)
+    call[1:] = [tokens[0] or 0, tokens[1] or 0]
     return text, tokens
 
 
@@ -269,7 +279,7 @@ def parse_reply(raw):
     return story, parse_state(block), bool(m)
 
 
-TURN_REMINDER = "\n\n[Nhắc: viết truyện tối thiểu 500 từ, rồi dòng ===TRANG_THAI=== và các dòng @nv/@sk/@canh.]"
+TURN_REMINDER = "\n\n[Nhắc: KHÔNG lặp hay thuật lại lời, hành động của người chơi; viết tiếp từ phản ứng sau đó theo luật chơi, rồi dòng ===TRANG_THAI=== và các dòng @nv/@sk/@canh.]"
 
 EXTRACT_PROMPT = """Đọc đoạn truyện và trạng thái đã biết, rồi chỉ trả về JSON các thay đổi xảy ra trong đoạn truyện:
 {"characters": [{"name": "tên", "traits": "một dòng, chỉ khi mới/đổi", "stats": {"tên chỉ số": giá trị mới}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên"]}], "scene": {"location": "địa điểm", "present": ["tên"]}}
@@ -429,7 +439,7 @@ def build_context(db, story_id, story, text, turn):
         lines += [f"- (lượt {e['turn']}) {e['text']}" for e in events]
     lines += ["", "[Người chơi]", text]
 
-    system_prompt = story["system_prompt"] + FORMAT_PROMPT
+    system_prompt = FORMAT_PROMPT.strip() + "\n\n[Luật chơi và phong cách của truyện]\n" + story["system_prompt"]
     if story["summary"]:
         system_prompt += f"\n\n[Tóm tắt truyện đến nay]\n{story['summary']}"
     return system_prompt, "\n".join(lines)
@@ -462,6 +472,11 @@ def maybe_compact(db, story_id, turn):
 @app.get("/")
 def index():
     return send_from_directory(app.static_folder, "index.html")
+
+
+@app.get("/api/usage")
+def usage():
+    return jsonify(recent_usage())
 
 
 @app.get("/api/stories")

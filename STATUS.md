@@ -60,3 +60,9 @@
 Chơi thử với API key thật, ghi lại lỗi giao diện hoặc chỗ AI trả JSON lạ rồi sửa. Chưa làm: embedding.
 
 - Đã thêm quy định cấu trúc narration vào `FORMAT_PROMPT` (cảnh, NPC xung quanh, phản ứng thế giới, dừng chờ người chơi). Độ dài và văn phong để prompt của từng truyện quyết định.
+
+## Tách prompt (2026-12-23)
+- `FORMAT_PROMPT` chỉ còn mô tả cách web hoạt động; độ dài, văn phong, bố cục, nhân vật do prompt từng truyện quyết định (bỏ yêu cầu 500 từ, cả trong `TURN_REMINDER`).
+- System prompt: `FORMAT_PROMPT` → prompt truyện → tóm tắt. Chưa thử với Gemini thật.
+- `TURN_REMINDER` cấm lặp lại lời/hành động người chơi.
+- Bộ đếm 60 giây (cửa sổ trượt, lưu RAM, `/api/usage`): lượt gọi/15 và token vào/250k, cạnh dòng token của câu trả lời cuối; vàng từ 80%, đỏ khi chạm trần.

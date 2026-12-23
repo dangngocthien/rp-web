@@ -1,4 +1,5 @@
 """Kiểm tra backend bằng Gemini giả lập. Chạy: python test_app.py"""
+import time
 import json
 import sqlite3
 import sys
@@ -132,7 +133,7 @@ assert r.get_json() == {"reply": "Bạn bước vào quán.", "tokens_in": 100, 
 url, headers, body = calls[-1]
 assert url.endswith("gemini-3.5-flash-lite:generateContent") and headers["x-goog-api-key"] == "k"
 assert body["generationConfig"]["maxOutputTokens"] == A.MAX_OUTPUT_TOKENS and "responseMimeType" not in body["generationConfig"]
-assert system().startswith("luật") and "===TRANG_THAI===" in system()
+assert system().index("===TRANG_THAI===") < system().index("[Luật chơi và phong cách của truyện]\nluật")
 assert "[Nhân vật liên quan]\n(chưa có)" in block() and block().endswith("[Người chơi]\nxin chào" + A.TURN_REMINDER)
 chars = characters(sid)
 assert set(chars) == {"Lan", "Bạn"}
@@ -433,3 +434,9 @@ assert c.post("/api/stories", json={"title": " "}).status_code == 400
 assert c.post("/api/stories/999/chat", json={"text": "x"}).status_code == 404
 assert c.get("/api/stories/999/memory").status_code == 404
 print("OK: tất cả kiểm tra đạt")
+
+# Bộ đếm 60 giây: lệnh cũ hơn 60 giây bị bỏ
+appmod_usage = __import__("app")
+appmod_usage.USAGE[:] = [[time.monotonic() - 61, 5, 1], [time.monotonic(), 7, 2]]
+assert [u["tokens_in"] for u in appmod_usage.app.test_client().get("/api/usage").get_json()] == [7]
+print("OK: bộ đếm 60 giây")

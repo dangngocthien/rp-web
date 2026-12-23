@@ -124,7 +124,7 @@
           <template x-for="(m, i) in messages" :key="i">
             <div>
               <p x-show="m.role === 'model'" class="prose-story" :class="m.shown !== undefined && 'skip-hint'" @click="skip(i)" x-text="shownText(m)"></p>
-              <p x-show="m.role === 'model' && m.tokens_in != null" class="mt-2 text-xs" style="color: var(--muted)" x-text="tokenNote(m)"></p>
+              <p x-show="m.role === 'model' && m.tokens_in != null" class="mt-2 text-xs flex flex-wrap gap-x-3" style="color: var(--muted)"><span x-text="tokenNote(m)"></span><span x-show="m === messages[messages.length - 1]" :style="usageStyle()" x-text="usageNote()"></span></p>
               <div x-show="m.role === 'model' && i === messages.length - 1 && !busy && m.shown === undefined" class="mt-1 -ml-1.5 flex flex-wrap gap-1">
                 <button class="link-btn" @click="regenerate()">Tạo lại</button>
                 <button class="link-btn" @click="editLast()">Sửa lời bạn</button>
@@ -276,7 +276,30 @@ function app() {
       if (!r.ok) throw Object.assign(new Error(data.error || `Lỗi ${r.status}`), { data });
       return data;
     },
+    usage: [], now: Date.now(),
+    async loadUsage() {
+      try {
+        const list = await this.api('/api/usage');
+        this.now = Date.now();
+        this.usage = list.map(u => ({ ...u, at: this.now - u.age * 1000 }));
+      } catch (e) {}
+    },
+    recentUsage() { return this.usage.filter(u => this.now - u.at < 60000); },
+    usageTokens() { return this.recentUsage().reduce((s, u) => s + u.tokens_in, 0); },
+    usageNote() {
+      const list = this.recentUsage();
+      const note = `60 giây qua: ${list.length}/15 lượt gọi · ${this.usageTokens().toLocaleString('vi-VN')}/250.000 token vào`;
+      if (!list.length) return note;
+      return `${note} · giảm sau ${Math.ceil((60000 - (this.now - list[0].at)) / 1000)}s`;
+    },
+    usageStyle() {
+      const level = Math.max(this.recentUsage().length / 15, this.usageTokens() / 250000);
+      return level >= 1 ? 'color: #dc2626' : level >= 0.8 ? 'color: #d97706' : '';
+    },
+
     async init() {
+      this.loadUsage();
+      setInterval(() => { this.now = Date.now(); }, 1000);
       this.stories = await this.api('/api/stories');
       if (this.stories.length) await this.open(this.stories[0].id);
       else this.creating = true;
@@ -348,6 +371,7 @@ function app() {
         this.draft = text;
         this.error = e.message;
       } finally {
+        this.loadUsage();
         this.busy = false;
         this.scrollDown();
       }
@@ -369,6 +393,7 @@ function app() {
         if (e.data && e.data.text) this.draft = e.data.text; // lượt đã gỡ khỏi máy chủ: bấm Gửi lại
         this.messages = await this.api(`/api/stories/${this.current.id}/messages`).catch(() => this.messages);
       } finally {
+        this.loadUsage();
         this.busy = false;
         this.scrollDown();
       }
