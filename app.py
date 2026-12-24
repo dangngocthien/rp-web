@@ -2,6 +2,7 @@ import json
 import re
 import sqlite3
 import time
+from array import array
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote
@@ -18,6 +19,11 @@ ROSTER_LIMIT = 30     # số tên nhân vật "khác" gửi kèm (chỉ tên, kh
 COMPACT_AT = 12       # đủ bấy nhiêu sự kiện cũ chưa tóm tắt thì nén vào bản tóm tắt
 KEEP_IMPORTANCE = 4   # sự kiện từ mức này trở lên vẫn được truy xuất dù đã tóm tắt
 MAX_EVENTS_PER_TURN = 3
+EMBED_MODEL = "gemini-embedding-2"   # đổi/tắt bằng "embed_model" trong config.json ("" = tắt)
+EMBED_DIM = 768
+EMBED_BATCH = 50       # số sự kiện cũ tối đa được tính bù vector mỗi lượt
+SIM_WEIGHT = 6         # điểm cộng tối đa cho độ giống nghĩa
+CAUSE_DEPTH = 2        # lần ngược tối đa mấy bước nguyên nhân
 MAX_OUTPUT_TOKENS = 4096   # trần token ra mỗi lượt (đổi bằng "max_output_tokens" trong config.json)
 STATE_MARK = re.compile(r"^[ \t]*={2,}[ \t]*TRANG_THAI[ \t]*={2,}[ \t]*$", re.M)
 RETRY_WAIT_MAX = 45   # 429: chờ tối đa bấy nhiêu giây mỗi lần; yêu cầu chờ lâu hơn thì báo lỗi luôn
@@ -29,12 +35,12 @@ SNAPSHOT_KEEP = 5     # số lượt gần nhất có thể hoàn tác chính x�
 # Chỉ mô tả cách web hoạt động; luật chơi của truyện nối phía sau (không lưu trong DB).
 FORMAT_PROMPT = """
 
-CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đến nay (nếu có, ở cuối hướng dẫn này), (vài lượt gần nhất là các tin trước đó), và trong tin của người chơi: [Cảnh hiện tại], [Nhân vật liên quan], [Nhân vật khác đã biết], [Sự kiện liên quan]. Đó là toàn bộ trí nhớ của bạn: dùng để giữ nhất quán, đừng nhắc lại nguyên văn các khối đó.
+CÁCH LÀM VIỆC: mỗi lượt bạn nhận (1) bản tóm tắt truyện đến nay (nếu có, ở cuối hướng dẫn này), (vài lượt gần nhất là các tin trước đó), và trong tin của người chơi: [Cảnh hiện tại], [Nhân vật liên quan], [Nhân vật khác đã biết], [Sự kiện liên quan], [Sự kiện vừa xảy ra]. Đó là toàn bộ trí nhớ của bạn: dùng để giữ nhất quán, đừng nhắc lại nguyên văn các khối đó.
 
 ĐỊNH DẠNG TRẢ LỜI (KHÔNG dùng JSON): viết phần truyện bằng chữ thường, tự do, rồi một dòng đúng như sau, rồi khối trạng thái:
 ===TRANG_THAI===
 @nv Tên nhân vật | traits=một dòng tính cách/vai trò | tên chỉ số=giá trị | tên chỉ số=giá trị
-@sk 3 | địa điểm | tên, tên | một câu ngắn về sự kiện (số đầu là độ quan trọng 1-5)
+@sk 3 | địa điểm | tên, tên | một câu ngắn về sự kiện (số đầu là độ quan trọng 1-5) | #12
 @canh địa điểm | tên, tên
 Mỗi dòng @ là một mục; dòng nào không có gì để ghi thì bỏ hẳn dòng đó. Khối trạng thái luôn ở CUỐI, không viết gì sau nó, và không viết lại truyện trong đó. Lượt nào không có thay đổi gì vẫn phải có dòng ===TRANG_THAI=== (để trống phía dưới).
 
@@ -43,6 +49,7 @@ Quy tắc:
 - @nv chỉ liệt kê nhân vật MỚI xuất hiện (có tên) hoặc nhân vật có chỉ số/đặc điểm THAY ĐỔI trong lượt này. Nhân vật của người chơi cũng tính nếu chưa có. Với nhân vật đã có, chỉ ghi các chỉ số thay đổi, và ghi GIÁ TRỊ MỚI (không ghi lượng tăng/giảm). traits chỉ ghi khi cần đổi.
 - Chỉ số: nhân vật đã có chỉ số nào thì dùng lại ĐÚNG tên chỉ số đó (giữ nguyên cách viết), không đặt tên khác cho cùng một thứ. Chỉ thêm chỉ số mới khi thật sự cần.
 - @sk: ghi 0-2 sự kiện THỰC SỰ đáng nhớ vừa xảy ra (quyết định, phát hiện, đổi quan hệ, chiến đấu, lời hứa, vật phẩm quan trọng). Mỗi sự kiện một câu ngắn, đủ rõ để hiểu khi đọc lại sau này mà không cần truyện. Độ quan trọng: 1 vụn vặt, 3 bình thường, 5 bước ngoặt của cả truyện. Không có gì đáng nhớ thì không ghi dòng @sk.
+- Nguyên nhân: nếu sự kiện mới xảy ra DO một sự kiện đã cho (có số #), thêm " | #số" ở cuối dòng @sk. Không rõ thì bỏ phần này, đừng đoán.
 - @canh: chỉ ghi khi địa điểm hoặc những người có mặt thay đổi, và ở lượt đầu tiên. Danh sách người có mặt luôn gồm cả nhân vật của người chơi.
 - Dùng đúng tên trong danh sách nhân vật đã cho. Không có gì thay đổi thì bỏ dòng đó.
 
@@ -83,6 +90,8 @@ NEW_COLUMNS = [
     ("messages", "tokens_in", "INTEGER"),
     ("messages", "tokens_out", "INTEGER"),
     ("messages", "snapshot", "TEXT"),  # trạng thái trước lượt này, chỉ giữ ở lượt cuối để hoàn tác
+    ("events", "cause_id", "INTEGER"),
+    ("events", "embedding", "BLOB"),
 ]
 
 
@@ -215,6 +224,33 @@ def call_gemini(system_prompt, history, json_mode=True, retry=True):
     return text, tokens
 
 
+def embed_texts(texts):
+    """Vector đã chuẩn hoá cho từng câu; None nếu tắt hoặc lỗi (khi đó chấm điểm như cũ)."""
+    try:
+        cfg = load_config()
+        model = cfg.get("embed_model", EMBED_MODEL)
+        if not model:
+            return None
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents",
+            headers={"x-goog-api-key": cfg["api_key"]},
+            json={"requests": [{"model": f"models/{model}", "content": {"parts": [{"text": t}]},
+                                "outputDimensionality": EMBED_DIM} for t in texts]},
+            timeout=15,
+        )
+        if not r.ok:
+            print(f"Embedding lỗi {r.status_code}: {r.text[:200]}")
+            return None
+        out = []
+        for e in r.json()["embeddings"]:
+            norm = sum(x * x for x in e["values"]) ** 0.5 or 1
+            out.append(array("f", (x / norm for x in e["values"])))
+        return out if len(out) == len(texts) else None
+    except (GeminiError, requests.RequestException, KeyError, ValueError, TypeError) as e:
+        print(f"Embedding lỗi: {e}")
+        return None
+
+
 def _num(v):
     for conv in (int, float):
         try:
@@ -251,11 +287,15 @@ def parse_state(block):
                 c["stats"] = stats
             chars.append(c)
         elif line.startswith("@sk "):
-            parts = _bar_split(line[4:], 4)
+            body, cause = line[4:], None
+            m = re.search(r"\|\s*#(\d+)\s*$", body)
+            if m:
+                body, cause = body[:m.start()], int(m.group(1))
+            parts = _bar_split(body, 4)
             if len(parts) == 4 and parts[3]:
                 imp = parts[0] if parts[0].isdigit() else 3
                 events.append({"text": parts[3], "importance": int(imp), "location": parts[1],
-                               "characters": [n.strip() for n in parts[2].split(",") if n.strip()]})
+                               "characters": [n.strip() for n in parts[2].split(",") if n.strip()], "cause": cause})
         elif line.startswith("@canh "):
             parts = _bar_split(line[6:], 2)
             scene = {"location": parts[0], "present": [n.strip() for n in parts[1].split(",") if n.strip()] if len(parts) > 1 else []}
@@ -282,7 +322,7 @@ def parse_reply(raw):
 TURN_REMINDER = "\n\n[Nhắc: KHÔNG lặp hay thuật lại lời, hành động của người chơi; viết tiếp từ phản ứng sau đó theo luật chơi, rồi dòng ===TRANG_THAI=== và các dòng @nv/@sk/@canh.]"
 
 EXTRACT_PROMPT = """Đọc đoạn truyện và trạng thái đã biết, rồi chỉ trả về JSON các thay đổi xảy ra trong đoạn truyện:
-{"characters": [{"name": "tên", "traits": "một dòng, chỉ khi mới/đổi", "stats": {"tên chỉ số": giá trị mới}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên"]}], "scene": {"location": "địa điểm", "present": ["tên"]}}
+{"characters": [{"name": "tên", "traits": "một dòng, chỉ khi mới/đổi", "stats": {"tên chỉ số": giá trị mới}}], "events": [{"text": "một câu ngắn", "importance": 3, "location": "địa điểm", "characters": ["tên"], "cause": số # của sự kiện nguyên nhân hoặc null}], "scene": {"location": "địa điểm", "present": ["tên"]}}
 Chỉ ghi nhân vật mới hoặc có chỉ số/đặc điểm thay đổi; dùng đúng tên và tên chỉ số đã biết; 0-2 sự kiện thật sự đáng nhớ; scene chỉ khi đổi. Không có gì thì dùng {}."""
 
 
@@ -382,32 +422,78 @@ def apply_events(db, story_id, events, turn):
         imp = imp if type(imp) is int and 1 <= imp <= 5 else 3
         location = e["location"].strip() if isinstance(e.get("location"), str) else ""
         keys = [_name_key(n) for n in _names(e.get("characters"))]
+        cause = e.get("cause")
+        if type(cause) is not int or not db.execute(
+                "SELECT 1 FROM events WHERE id = ? AND story_id = ?", (cause, story_id)).fetchone():
+            cause = None
         db.execute(
-            "INSERT INTO events (story_id, turn, text, importance, location, char_keys) VALUES (?, ?, ?, ?, ?, ?)",
-            (story_id, turn, e["text"].strip(), imp, location, _dumps(keys)),
+            "INSERT INTO events (story_id, turn, text, importance, location, char_keys, cause_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (story_id, turn, e["text"].strip(), imp, location, _dumps(keys), cause),
         )
 
 
 # ---------- Dựng prompt: chỉ gửi phần liên quan ----------
 
-def retrieve_events(db, story_id, turn, focus_keys, location, text):
-    """Sự kiện cũ (ngoài cửa sổ gần đây) liên quan nhất: độ quan trọng + trùng địa điểm/nhân vật/từ khoá."""
-    rows = db.execute(
-        "SELECT turn, text, importance, location, char_keys FROM events "
-        "WHERE story_id = ? AND turn < ? AND (summarized = 0 OR importance >= ?)",
-        (story_id, turn - RECENT_TURNS, KEEP_IMPORTANCE),
+def similarities(db, story_id, query):
+    """{id sự kiện: độ giống nghĩa 0..1 so với câu hỏi}. Gộp luôn việc tính vector còn thiếu vào một lần gọi."""
+    missing = db.execute(
+        "SELECT id, text FROM events WHERE story_id = ? AND embedding IS NULL ORDER BY id DESC LIMIT ?",
+        (story_id, EMBED_BATCH),
     ).fetchall()
+    has_any = db.execute("SELECT 1 FROM events WHERE story_id = ?", (story_id,)).fetchone()
+    if not has_any:
+        return {}
+    vectors = embed_texts([f"task: search result | query: {query}"]
+                          + [f"title: none | text: {e['text']}" for e in missing])
+    if not vectors:
+        return {}
+    db.executemany("UPDATE events SET embedding = ? WHERE id = ?",
+                   [(v.tobytes(), e["id"]) for e, v in zip(missing, vectors[1:])])
+    db.commit()
+    sims = {
+        r["id"]: sum(x * y for x, y in zip(vectors[0], array("f", r["embedding"])))
+        for r in db.execute("SELECT id, embedding FROM events WHERE story_id = ? AND embedding IS NOT NULL", (story_id,))
+    }
+    if not sims:
+        return {}
+    low, high = min(sims.values()), max(sims.values())
+    return {i: (v - low) / (high - low) if high > low else 0 for i, v in sims.items()}
+
+
+def retrieve_events(db, story_id, turn, focus_keys, location, text):
+    """Sự kiện cũ liên quan nhất (quan trọng + địa điểm/nhân vật/từ khoá/nghĩa), kèm chuỗi nguyên nhân."""
+    sims = similarities(db, story_id, f"{location}. {text}" if location else text)
+    rows = db.execute(
+        "SELECT id, turn, text, importance, location, char_keys, summarized, cause_id FROM events WHERE story_id = ?",
+        (story_id,),
+    ).fetchall()
+    by_id = {e["id"]: e for e in rows}
+    old = lambda e: e["turn"] < turn - RECENT_TURNS
     words = _words(text)
     scored = []
     for e in rows:
-        score = e["importance"]
+        if not old(e) or (e["summarized"] and e["importance"] < KEEP_IMPORTANCE):
+            continue
+        score = e["importance"] + SIM_WEIGHT * sims.get(e["id"], 0)
         if location and e["location"].casefold() == location.casefold():
             score += 3
         score += 2 * len(focus_keys & set(json.loads(e["char_keys"])))
         score += min(3, len(words & _words(e["text"])))
         scored.append((score, e["turn"], e))
-    top = sorted(scored, key=lambda s: (-s[0], -s[1]))[:EVENT_LIMIT]
-    return [e for _, _, e in sorted(top, key=lambda s: s[1])]
+    picked = {}
+    for _, _, e in sorted(scored, key=lambda s: (-s[0], -s[1])):
+        # nguyên nhân được kéo theo kể cả khi đã tóm tắt hoặc ít quan trọng
+        for _step in range(CAUSE_DEPTH + 1):
+            if e is None or not old(e) or len(picked) >= EVENT_LIMIT:
+                break
+            picked[e["id"]] = e
+            e = by_id.get(e["cause_id"])
+    return sorted(picked.values(), key=lambda e: (e["turn"], e["id"]))
+
+
+def _event_line(e):
+    cause = f" (do #{e['cause_id']})" if e["cause_id"] else ""
+    return f"- #{e['id']} (lượt {e['turn']}) {e['text']}{cause}"
 
 
 def build_context(db, story_id, story, text, turn):
@@ -436,7 +522,14 @@ def build_context(db, story_id, story, text, turn):
         lines.append("[Nhân vật khác đã biết] " + ", ".join(others))
     if events:
         lines.append("[Sự kiện liên quan]")
-        lines += [f"- (lượt {e['turn']}) {e['text']}" for e in events]
+        lines += [_event_line(e) for e in events]
+    recent = db.execute(  # để AI trỏ được nguyên nhân tới chuyện vừa xảy ra
+        "SELECT id, turn, text, cause_id FROM events WHERE story_id = ? AND turn >= ? AND turn > 0 ORDER BY id DESC LIMIT ?",
+        (story_id, turn - RECENT_TURNS, EVENT_LIMIT),
+    ).fetchall()
+    if recent:
+        lines.append("[Sự kiện vừa xảy ra]")
+        lines += [_event_line(e) for e in reversed(recent)]
     lines += ["", "[Người chơi]", text]
 
     system_prompt = FORMAT_PROMPT.strip() + "\n\n[Luật chơi và phong cách của truyện]\n" + story["system_prompt"]
@@ -560,6 +653,9 @@ def undo_last_turn(db, story_id):
         return None
     model, user = rows
     turn = db.execute("SELECT COUNT(*) FROM messages WHERE story_id = ? AND role = 'user'", (story_id,)).fetchone()[0]
+    db.execute(
+        "UPDATE events SET cause_id = NULL WHERE story_id = ? AND cause_id IN "
+        "(SELECT id FROM events WHERE story_id = ? AND turn = ?)", (story_id, story_id, turn))
     db.execute("DELETE FROM events WHERE story_id = ? AND turn = ?", (story_id, turn))
     snap = json.loads(model["snapshot"]) if model["snapshot"] else None
     if snap:
@@ -670,7 +766,7 @@ def get_memory(story_id):
     if not story:
         return jsonify(error="Không tìm thấy truyện."), 404
     events = db.execute(
-        "SELECT id, turn, text, importance, location, summarized FROM events WHERE story_id = ? ORDER BY turn, id",
+        "SELECT id, turn, text, importance, location, summarized, cause_id FROM events WHERE story_id = ? ORDER BY turn, id",
         (story_id,),
     ).fetchall()
     return jsonify(summary=story["summary"], scene=json.loads(story["scene_json"]), events=[dict(e) for e in events])
@@ -788,6 +884,8 @@ def edit_event(story_id, event_id):
     importance = _importance(data["importance"]) if "importance" in data else row["importance"]
     location = data["location"].strip() if isinstance(data.get("location"), str) else row["location"]
     db.execute("UPDATE events SET text = ?, importance = ?, location = ? WHERE id = ?", (text, importance, location, event_id))
+    if text != row["text"]:
+        db.execute("UPDATE events SET embedding = NULL WHERE id = ?", (event_id,))
     db.commit()
     return jsonify(id=event_id, text=text, importance=importance, location=location)
 
@@ -796,6 +894,8 @@ def edit_event(story_id, event_id):
 def delete_event(story_id, event_id):
     db = get_db()
     cur = db.execute("DELETE FROM events WHERE id = ? AND story_id = ?", (event_id, story_id))
+    if cur.rowcount:
+        db.execute("UPDATE events SET cause_id = NULL WHERE story_id = ? AND cause_id = ?", (story_id, event_id))
     db.commit()
     return ("", 204) if cur.rowcount else (jsonify(error="Không tìm thấy sự kiện."), 404)
 
@@ -822,7 +922,7 @@ def export_story(story_id):
         ],
         "events": [
             {**r, "char_keys": json.loads(r["char_keys"])}
-            for r in q("SELECT turn, text, importance, location, char_keys, summarized FROM events WHERE story_id = ? ORDER BY id")
+            for r in q("SELECT id, cause_id, turn, text, importance, location, char_keys, summarized FROM events WHERE story_id = ? ORDER BY id")
         ],
     }
     filename = quote(f"{story['title']}.json")
@@ -860,14 +960,21 @@ def import_story():
                 (sid, name, _name_key(name), str_or(c.get("traits")), _dumps(_clean_stats(c.get("stats"))),
                  c["last_turn"] if type(c.get("last_turn")) is int else 0),
             )
+    new_ids, causes = {}, []
     for e in _as_list(data.get("events")):
         if isinstance(e, dict) and isinstance(e.get("text"), str) and e["text"].strip():
-            db.execute(
+            cur = db.execute(
                 "INSERT INTO events (story_id, turn, text, importance, location, char_keys, summarized) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (sid, e["turn"] if type(e.get("turn")) is int and e["turn"] >= 0 else 0, e["text"].strip(),
                  _importance(e.get("importance")), str_or(e.get("location")),
                  _dumps([k for k in _as_list(e.get("char_keys")) if isinstance(k, str)]), 1 if e.get("summarized") else 0),
             )
+            if type(e.get("id")) is int:
+                new_ids[e["id"]] = cur.lastrowid
+            if type(e.get("cause_id")) is int:
+                causes.append((e["cause_id"], cur.lastrowid))
+    db.executemany("UPDATE events SET cause_id = ? WHERE id = ?",
+                   [(new_ids[old], new) for old, new in causes if old in new_ids])
     db.commit()
     return jsonify(id=sid, title=data["title"].strip()), 201
 

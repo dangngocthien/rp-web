@@ -55,7 +55,18 @@ def gemini_json(narration, **state):
     return gemini_text(narration + "\n===TRANG_THAI===\n" + "\n".join(lines))
 
 
+embed_calls, embed_on = [], False
+
+
 def fake_post(url, headers, json, timeout):
+    if "batchEmbedContents" in url:
+        if not embed_on:
+            return Resp(ok=False, status_code=500)
+        texts = [r["content"]["parts"][0]["text"] for r in json["requests"]]
+        embed_calls.append(texts)
+        # "giết" và "thù" cùng nghĩa trong bản giả lập
+        vec = lambda t: [1.0, 0.0] if ("giết" in t or "thù" in t) else [0.0, 1.0]
+        return Resp(payload={"embeddings": [{"values": vec(t)} for t in texts]})
     calls.append((url, headers, json))
     sys_text = json.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
     if sys_text.startswith(A.EXTRACT_PROMPT[:30]):  # lệnh trích trạng thái dự phòng
@@ -213,8 +224,8 @@ for t in range(2, 8):
     seen[t] = block()
 # Sự kiện chỉ vào prompt khi đã ra khỏi cửa sổ gần đây (lượt 1 xuất hiện từ lượt RECENT_TURNS + 2)
 first = A.RECENT_TURNS + 2
-assert all("(lượt 1)" not in seen[t] for t in range(2, first))
-assert "(lượt 1) Bạn gặp Lan ở quán" in seen[first]
+assert all("[Sự kiện liên quan]" not in seen[t] and "[Sự kiện vừa xảy ra]" in seen[t] for t in range(2, first))
+assert "(lượt 1) Bạn gặp Lan ở quán" in seen[first].split("[Sự kiện liên quan]")[1]
 # Người có mặt thì kèm chỉ số; người khác chỉ có tên trong danh sách nhắc
 assert "- Lan | chủ quán |" in seen[6] and "- Bạn |" in seen[6]
 assert "- Xa |" not in seen[6] and "[Nhân vật khác đã biết] " in seen[6] and "Xa" in seen[6].split("[Nhân vật khác đã biết]")[1].split("\n")[0]
@@ -433,6 +444,39 @@ assert c.get("/").status_code == 200
 assert c.post("/api/stories", json={"title": " "}).status_code == 400
 assert c.post("/api/stories/999/chat", json={"text": "x"}).status_code == 404
 assert c.get("/api/stories/999/memory").status_code == 404
+# Chuỗi nguyên nhân + embedding
+assert A.parse_state("@sk 3 | rừng | A, B | trốn đi | #12")["events"][0] == {
+    "text": "trốn đi", "importance": 3, "location": "rừng", "characters": ["A", "B"], "cause": 12}
+sid = new_story("nhân quả")
+db = sqlite3.connect(A.DB_PATH)
+db.row_factory = sqlite3.Row
+add = lambda turn, text, imp, cause=None: db.execute(
+    "INSERT INTO events (story_id, turn, text, importance, cause_id) VALUES (?, ?, ?, ?, ?)",
+    (sid, turn, text, imp, cause)).lastrowid
+root = add(1, "giết đệ tử", 1)
+hunt = add(2, "bị truy đuổi", 1, root)
+hide = add(3, "trốn vào rừng", 4, hunt)
+for n in range(10):
+    add(4 + n, f"chuyện vặt {n}", 2)
+lone = add(1, "giết con sói", 1)
+db.commit()
+got = [e["id"] for e in A.retrieve_events(db, sid, 50, set(), "", "rời rừng")]
+assert {root, hunt, hide} <= set(got) and len(got) <= A.EVENT_LIMIT and got.index(root) < got.index(hide), got
+assert lone not in [e["id"] for e in A.retrieve_events(db, sid, 50, set(), "", "thù")]  # embedding đang lỗi
+embed_on = True
+assert lone in [e["id"] for e in A.retrieve_events(db, sid, 50, set(), "", "thù")]
+assert len(embed_calls) == 1 and len(embed_calls[0]) == 15
+A.retrieve_events(db, sid, 50, set(), "", "x")
+assert len(embed_calls[-1]) == 1  # vector đã lưu, không tính lại
+data = c.get(f"/api/stories/{sid}/export").get_json()
+copy = c.post("/api/stories/import", json=data).get_json()["id"]
+ev = {e["text"]: e for e in memory(copy)["events"]}
+assert ev["bị truy đuổi"]["cause_id"] == ev["giết đệ tử"]["id"]
+assert c.delete(f"/api/stories/{sid}/events/{root}").status_code == 204
+assert {e["id"]: e for e in memory(sid)["events"]}[hunt]["cause_id"] is None
+db.close()
+embed_on = False
+
 print("OK: tất cả kiểm tra đạt")
 
 # Bộ đếm 60 giây: lệnh cũ hơn 60 giây bị bỏ

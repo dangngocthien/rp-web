@@ -66,3 +66,9 @@ Chơi thử với API key thật, ghi lại lỗi giao diện hoặc chỗ AI tr
 - System prompt: `FORMAT_PROMPT` → prompt truyện → tóm tắt. Chưa thử với Gemini thật.
 - `TURN_REMINDER` cấm lặp lại lời/hành động người chơi.
 - Bộ đếm 60 giây (cửa sổ trượt, lưu RAM, `/api/usage`): lượt gọi/15 và token vào/250k, cạnh dòng token của câu trả lời cuối; vàng từ 80%, đỏ khi chạm trần.
+
+## Chuỗi nguyên nhân + embedding (2026-12-24)
+- `events` thêm `cause_id`, `embedding` (DB cũ tự nâng cấp). AI ghi `| #số` cuối dòng `@sk`; truy xuất kéo theo tối đa 2 bước nguyên nhân, vẫn trong `EVENT_LIMIT`.
+- Embedding `gemini-embedding-2` (768 chiều), 1 lệnh gọi mỗi lượt, tính bù 50 sự kiện cũ/lượt; lỗi thì chấm điểm như cũ. Tắt bằng `"embed_model": ""` trong config.json.
+- Thêm khối `[Sự kiện vừa xảy ra]` để AI trỏ nguyên nhân. Sự kiện cũ chưa có liên kết; giao diện chưa hiện liên kết.
+- Chưa thử với Gemini thật.
