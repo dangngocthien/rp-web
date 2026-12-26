@@ -477,6 +477,25 @@ assert {e["id"]: e for e in memory(sid)["events"]}[hunt]["cause_id"] is None
 db.close()
 embed_on = False
 
+# Bản đồ sự kiện: dây nguyên nhân + giống nghĩa, không gọi API
+gsid = new_story()
+db = A.sqlite3.connect(A.DB_PATH)
+def add(text, vec, cause=None):
+    blob = A.array("f", vec).tobytes() if vec else None
+    cur = db.execute("INSERT INTO events (story_id, turn, text, importance, location, char_keys, cause_id, embedding) VALUES (?, 1, ?, 3, '', '[]', ?, ?)",
+                     (gsid, text, cause, blob))
+    return cur.lastrowid
+a = add("a", [1, 0]); b = add("b", [1, 0], a); d = add("d", [0, 1]); e = add("e", None, d)
+db.commit()
+db.close()
+before = len(embed_calls)
+graph = c.get(f"/api/stories/{gsid}/graph").get_json()
+pairs = [(x["type"], frozenset((x["from"], x["to"]))) for x in graph["edges"]]
+assert len(graph["nodes"]) == 4 and ("cause", frozenset((a, b))) in pairs and ("cause", frozenset((d, e))) in pairs, graph
+assert ("similar", frozenset((a, b))) not in pairs and ("similar", frozenset((a, d))) in pairs, graph
+assert len({p for _, p in pairs}) == len(pairs) and len(embed_calls) == before
+assert c.get("/api/stories/999999/graph").status_code == 404
+
 print("OK: tất cả kiểm tra đạt")
 
 # Bộ đếm 60 giây: lệnh cũ hơn 60 giây bị bỏ

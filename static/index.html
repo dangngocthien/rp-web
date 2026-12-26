@@ -160,6 +160,7 @@
     <div class="flex items-center gap-1 px-3 pt-2 border-b" style="border-color: var(--line);">
       <button class="tab" :class="tab === 'chars' && 'on'" @click="tab = 'chars'">Nhân vật</button>
       <button class="tab" :class="tab === 'events' && 'on'" @click="tab = 'events'">Dòng thời gian</button>
+      <button class="tab" @click="openGraph()">Bản đồ</button>
       <button class="link-btn ml-auto xl:hidden" @click="panelOpen = false">Đóng</button>
     </div>
     <div class="flex-1 overflow-y-auto p-3 space-y-3">
@@ -256,7 +257,51 @@
   </aside>
 </div>
 
+  <!-- Bản đồ sự kiện -->
+  <div x-show="graphOpen" style="display: none; background: var(--bg);" class="fixed inset-0 z-30 flex flex-col" role="dialog" aria-label="Bản đồ sự kiện" @keydown.escape.window="closeGraph()">
+    <div class="flex items-center gap-3 px-4 py-2 border-b text-sm" style="border-color: var(--line);">
+      <span>Bản đồ sự kiện</span>
+      <span class="truncate" style="color: var(--muted)">Mũi tên: nguyên nhân · nét mờ: giống nghĩa · màu: địa điểm</span>
+      <button class="btn-quiet ml-auto" @click="closeGraph()">Đóng</button>
+    </div>
+    <p class="p-4 text-sm" x-show="graphNote" x-text="graphNote" role="status"></p>
+    <div x-ref="graph" class="flex-1 min-h-0" style="background: radial-gradient(circle at center, #141a33, #05060d 75%);"></div>
+    <div class="card m-3 text-sm" x-show="graphPick">
+      <p style="color: var(--muted)" x-text="graphPick && `Lượt ${graphPick.turn} · ${graphPick.location || 'không rõ địa điểm'} · ${dots(graphPick.importance)}`"></p>
+      <p x-text="graphPick && graphPick.text"></p>
+    </div>
+  </div>
+
 <script>
+let network = null; // để ngoài Alpine, tránh bị bọc proxy
+const VIS_URL = 'https://cdn.jsdelivr.net/npm/vis-network@9.1.9/standalone/umd/vis-network.min.js';
+const loadVis = () => window.vis ? Promise.resolve() : new Promise((ok, fail) => {
+  const s = document.createElement('script');
+  s.src = VIS_URL; s.onload = ok;
+  s.onerror = () => { s.remove(); fail(new Error('Không tải được thư viện vẽ bản đồ (cần mạng).')); };
+  document.head.appendChild(s);
+});
+// Neuron phát quang: quầng sáng toả ra quanh lõi gần trắng
+const NEON = ['#22d3ee', '#e879f9', '#a3e635', '#fbbf24', '#818cf8', '#fb7185', '#34d399', '#60a5fa'];
+const neuron = (color, r, text) => ({ ctx, x, y, state: { selected } }) => ({
+  drawNode() {
+    const circle = (radius, stops) => {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+      stops.forEach(([at, c]) => g.addColorStop(at, c));
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y, radius, 0, 2 * Math.PI); ctx.fill();
+    };
+    const halo = r * (selected ? 4.2 : 3);
+    circle(halo, [[0, color + (selected ? 'ee' : 'aa')], [0.35, color + '55'], [1, color + '00']]);
+    circle(r, [[0, '#ffffff'], [0.4, '#ffffff'], [0.7, color], [1, color]]);
+  },
+  drawExternalLabel() {
+    ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillStyle = selected ? '#ffffff' : '#aab0d0';
+    ctx.fillText(text, x, y + r + 10);
+  },
+  nodeDimensions: { width: r * 2, height: r * 2 },
+});
 const DEFAULT_PROMPT = `Bạn là người dẫn truyện cho một trò chơi nhập vai chữ. Người chơi nhập hành động hoặc lời thoại; bạn kể tiếp diễn biến bằng tiếng Việt, ngôi thứ hai ("bạn"), khoảng 300-500 từ mỗi lượt.
 Giữ nhất quán với những gì đã xảy ra. Có thể tự tạo nhân vật và sự kiện mới, nhưng không quyết định thay hành động của người chơi.
 Bối cảnh: (viết thế giới, nhân vật chính, giọng văn bạn muốn ở đây)`;
@@ -312,6 +357,55 @@ function app() {
       this.messages = await this.api(`/api/stories/${id}/messages`);
       this.scrollDown();
       await this.loadPanel();
+    },
+    graphOpen: false, graphNote: '', graphPick: null,
+    closeGraph() {
+      this.graphOpen = false;
+      if (network) { network.destroy(); network = null; }
+    },
+    async openGraph() {
+      this.graphOpen = true; this.graphNote = 'Đang dựng bản đồ...'; this.graphPick = null;
+      try {
+        const [data] = await Promise.all([this.api(`/api/stories/${this.current.id}/graph`), loadVis()]);
+        if (!this.graphOpen) return;
+        if (!data.nodes.length) { this.graphNote = 'Chưa có sự kiện nào.'; return; }
+        this.graphNote = '';
+        this.$nextTick(() => this.drawGraph(data));
+      } catch (e) { this.graphNote = e.message; }
+    },
+    drawGraph(data) {
+      if (network) network.destroy();
+      const places = [...new Set(data.nodes.map(n => n.location))];
+      const color = n => NEON[places.indexOf(n.location) % NEON.length];
+      network = new vis.Network(this.$refs.graph, {
+        nodes: data.nodes.map(n => ({
+          id: n.id, shape: 'custom',
+          ctxRenderer: neuron(color(n), 5 + n.importance * 2.5, n.text.length > 28 ? n.text.slice(0, 28) + '…' : n.text),
+        })),
+        edges: data.edges.map(e => e.type === 'cause'
+          ? { id: `${e.from}>${e.to}`, from: e.from, to: e.to, arrows: 'to', width: 2, color: { color: '#fcd34d', highlight: '#fff3b0' },
+              shadow: { enabled: true, color: '#f59e0b', size: 12, x: 0, y: 0 } }
+          : { from: e.from, to: e.to, color: { color: '#67e8f9', highlight: '#a5f3fc', opacity: 0.22 } }),
+      }, {
+        physics: { solver: 'forceAtlas2Based', stabilization: { iterations: 150 } },
+      });
+      const causes = data.edges.filter(e => e.type === 'cause');
+      network.on('click', p => {
+        this.graphPick = data.nodes.find(n => n.id === p.nodes[0]) || null;
+        if (!this.graphPick) return network.unselectAll();
+        // Sáng cả chuỗi: ngược về nguyên nhân và xuôi theo hệ quả
+        const nodes = new Set([this.graphPick.id]), edges = [];
+        for (const [a, b] of [['from', 'to'], ['to', 'from']]) {
+          const queue = [this.graphPick.id];
+          while (queue.length) {
+            const id = queue.shift();
+            causes.filter(e => e[b] === id).forEach(e => {
+              edges.push(`${e.from}>${e.to}`); nodes.add(e[a]); queue.push(e[a]);
+            });
+          }
+        }
+        network.setSelection({ nodes: [...nodes], edges }, { highlightEdges: false });
+      });
     },
     async loadPanel() {
       if (!this.current) return;

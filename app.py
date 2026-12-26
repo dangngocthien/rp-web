@@ -3,6 +3,7 @@ import re
 import sqlite3
 import time
 from array import array
+from operator import mul
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote
@@ -21,6 +22,8 @@ KEEP_IMPORTANCE = 4   # sự kiện từ mức này trở lên vẫn được tr
 MAX_EVENTS_PER_TURN = 3
 EMBED_MODEL = "gemini-embedding-2"   # đổi/tắt bằng "embed_model" trong config.json ("" = tắt)
 EMBED_DIM = 768
+GRAPH_MAX = 300        # bản đồ chỉ vẽ bấy nhiêu sự kiện mới nhất (so từng cặp bằng Python)
+GRAPH_NEIGHBORS = 2    # mỗi sự kiện nối với bấy nhiêu sự kiện giống nghĩa nhất
 EMBED_BATCH = 50       # số sự kiện cũ tối đa được tính bù vector mỗi lượt
 SIM_WEIGHT = 6         # điểm cộng tối đa cho độ giống nghĩa
 CAUSE_DEPTH = 2        # lần ngược tối đa mấy bước nguyên nhân
@@ -770,6 +773,34 @@ def get_memory(story_id):
         (story_id,),
     ).fetchall()
     return jsonify(summary=story["summary"], scene=json.loads(story["scene_json"]), events=[dict(e) for e in events])
+
+
+@app.get("/api/stories/<int:story_id>/graph")
+def get_graph(story_id):
+    """Bản đồ sự kiện: chỉ đọc DB, dùng vector đã lưu, không gọi API."""
+    db = get_db()
+    if not _story_exists(db, story_id):
+        return jsonify(error="Không tìm thấy truyện."), 404
+    rows = db.execute(
+        "SELECT id, turn, text, importance, location, cause_id, embedding FROM events "
+        "WHERE story_id = ? ORDER BY id DESC LIMIT ?", (story_id, GRAPH_MAX)).fetchall()[::-1]
+    ids = {r["id"] for r in rows}
+    edges = [{"from": r["cause_id"], "to": r["id"], "type": "cause"} for r in rows if r["cause_id"] in ids]
+    linked = {frozenset((e["from"], e["to"])) for e in edges}
+    vectors = [(r["id"], array("f", r["embedding"])) for r in rows if r["embedding"]]
+    near = {i: [] for i, _ in vectors}
+    for n, (a, va) in enumerate(vectors):
+        for b, vb in vectors[n + 1:]:
+            score = sum(map(mul, va, vb))
+            near[a].append((score, b))
+            near[b].append((score, a))
+    for a, scores in near.items():
+        for _, b in sorted(scores, reverse=True)[:GRAPH_NEIGHBORS]:
+            if frozenset((a, b)) not in linked:
+                linked.add(frozenset((a, b)))
+                edges.append({"from": a, "to": b, "type": "similar"})
+    nodes = [{k: r[k] for k in ("id", "turn", "text", "importance", "location")} for r in rows]
+    return jsonify(nodes=nodes, edges=edges)
 
 
 # ---------- Giai đoạn 7: sửa tay nhân vật/sự kiện, xuất/nhập truyện ----------

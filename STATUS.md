@@ -72,3 +72,6 @@ Chơi thử với API key thật, ghi lại lỗi giao diện hoặc chỗ AI tr
 - Embedding `gemini-embedding-2` (768 chiều), 1 lệnh gọi mỗi lượt, tính bù 50 sự kiện cũ/lượt; lỗi thì chấm điểm như cũ. Tắt bằng `"embed_model": ""` trong config.json.
 - Thêm khối `[Sự kiện vừa xảy ra]` để AI trỏ nguyên nhân. Sự kiện cũ chưa có liên kết; giao diện chưa hiện liên kết.
 - Chưa thử với Gemini thật.
+
+## Bản đồ sự kiện (2026-12-26)
+- Tab "Bản đồ": `GET /api/stories/<id>/graph` + vis-network (CDN). Mũi tên = nguyên nhân, nét mờ = 2 sự kiện giống nghĩa nhất (vector đã lưu, không gọi API), màu = địa điểm; tối đa 300 sự kiện mới nhất. Bấm nút để sáng chuỗi nguyên nhân.
